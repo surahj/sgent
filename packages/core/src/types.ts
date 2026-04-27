@@ -1,4 +1,6 @@
+import type { LRUCache } from 'lru-cache'
 import type { ZodType } from 'zod'
+import type { FileState } from './tools/sandbox/read-file-state.js'
 
 // ─── Terminal Reasons ────────────────────────────────────────────────────────
 // The typed return value of the agent loop generator. Every possible reason
@@ -66,6 +68,8 @@ export interface SandboxContext {
   fakeFs?: Map<string, string>
   rpcClient?: SandboxRpcClient
   abortSignal: AbortSignal
+  // Per-session staleness tracking — populated by read_file, checked by edit_file.
+  readFileStateCache?: LRUCache<string, FileState>
 }
 
 export interface Tool<TInput = unknown, TOutput = unknown> {

@@ -10,12 +10,15 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.91.1",
+    "@sgent/sandbox-rpc": "workspace:*",
     "dockerode": "^4.0.0",
     "lru-cache": "^10.4.0",
+    "ws": "^8.20.0",
     "zod": "^3.23.0",
     "zod-to-json-schema": "^3.23.0"
   },
   "devDependencies": {
-    "@types/dockerode": "^3.3.29"
+    "@types/dockerode": "^3.3.29",
+    "@types/ws": "^8.18.1"
   }
 }
