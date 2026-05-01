@@ -1,0 +1,25 @@
+{
+  "name": "@sgent/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "dev": "node --watch --import tsx src/index.ts",
+    "start": "tsx src/index.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "smoke": "tsx src/__smoke.ts",
+    "smoke:persist": "tsx src/__smoke-persist.ts"
+  },
+  "dependencies": {
+    "@sgent/core": "workspace:*",
+    "@hono/node-server": "^1.13.0",
+    "hono": "^4.6.0",
+    "ws": "^8.20.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
+  }
+}

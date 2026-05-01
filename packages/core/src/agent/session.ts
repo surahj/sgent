@@ -9,7 +9,7 @@ export function createSession(userMessage: string): Session {
     totalInputTokens: 0,
     totalOutputTokens: 0,
     totalCacheReadTokens: 0,
-    permissionMode: 'bypass',
+    permissionMode: 'bypassPermissions',
   }
 }
 

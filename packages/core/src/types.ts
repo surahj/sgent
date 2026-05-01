@@ -1,6 +1,9 @@
 import type { LRUCache } from 'lru-cache'
 import type { ZodType } from 'zod'
 import type { FileState } from './tools/sandbox/read-file-state.js'
+import type { PermissionMode } from './permissions/modes.js'
+
+export type { PermissionMode }
 
 // ─── Terminal Reasons ────────────────────────────────────────────────────────
 // The typed return value of the agent loop generator. Every possible reason
@@ -44,6 +47,9 @@ export type AgentEvent =
   | { type: 'turn_start'; turn: number }
   | { type: 'turn_end'; turn: number; usage: TokenUsage }
   | { type: 'terminal'; reason: TerminalReason }
+  | { type: 'permission:requested'; promptId: string; tool: string; input: unknown; reason: string }
+  | { type: 'permission:resolved'; promptId: string; decision: 'allow' | 'deny'; via: 'hook' | 'rule' | 'tool' | 'mode' | 'prompt' | 'timeout'; ruleId?: string }
+  | { type: 'permission:timeout'; promptId: string }
 
 // ─── Tool System ──────────────────────────────────────────────────────────────
 
@@ -107,7 +113,7 @@ export interface Session {
   totalInputTokens: number
   totalOutputTokens: number
   totalCacheReadTokens: number
-  permissionMode: 'bypass' | 'default' | 'acceptEdits' | 'plan'
+  permissionMode: PermissionMode
 }
 
 // ─── Provider Adapter Interface ───────────────────────────────────────────────

@@ -1,0 +1,118 @@
+import { createServer } from 'node:http'
+import { mkdir } from 'node:fs/promises'
+import { getRequestListener } from '@hono/node-server'
+import {
+  createProvider,
+  createSandboxRegistry,
+  openSgentDb,
+  SandboxOrchestrator,
+} from '@sgent/core'
+import { createApp } from './app.js'
+import { resolveAuth } from './auth.js'
+import { SessionManager } from './sessions/manager.js'
+import { SessionFanout } from './ws/fanout.js'
+import { attachWsServer } from './ws/server.js'
+
+export async function start(): Promise<{ close: () => Promise<void>; port: number }> {
+  const port = parseInt(process.env['PORT'] ?? '8787', 10)
+  const host = process.env['HOST'] ?? '127.0.0.1'
+  const dataDir = process.env['SGENT_DATA_DIR'] ?? 'data'
+  await mkdir(dataDir, { recursive: true })
+
+  const serverStartedAt = Date.now()
+
+  const auth = await resolveAuth(process.env, dataDir)
+  const isSecure = process.env['SGENT_TLS'] === '1'
+
+  const provider = createProvider()
+  const registry = createSandboxRegistry()
+
+  const dbPath = process.env['SGENT_DB'] ?? `${dataDir}/sgent.db`
+  const opened = openSgentDb(dbPath)
+
+  const orchestrator = new SandboxOrchestrator({ sessionRepo: opened.sessions })
+
+  // Sweep leaked containers from prior crashed runs, then boot pool + hibernator
+  try {
+    const swept = await orchestrator.cleanupStale()
+    if (swept > 0) console.log(`(swept ${swept} stale container${swept > 1 ? 's' : ''})`)
+  } catch (err) {
+    console.warn('[startup] cleanupStale skipped (Docker may be down):', err instanceof Error ? err.message : err)
+  }
+  try {
+    await orchestrator.boot(dataDir)
+    const ps = orchestrator.poolStatus()
+    if (ps.capacity > 0) console.log(`[pool] warming ${ps.capacity} container(s)`)
+  } catch (err) {
+    console.warn('[startup] pool/hibernator boot skipped:', err instanceof Error ? err.message : err)
+  }
+  if (opened.migration.from !== opened.migration.to) {
+    console.log(`[db] migrated schema ${opened.migration.from} → ${opened.migration.to}`)
+  }
+
+  const fanout = new SessionFanout()
+  const manager = new SessionManager({
+    fanout,
+    orchestrator,
+    provider,
+    registry,
+    persistence: {
+      db: opened.db,
+      projects: opened.projects,
+      sessions: opened.sessions,
+      messages: opened.messages,
+      rules: opened.rules,
+    },
+    serverStartedAt,
+  })
+  manager.boot()
+
+  const app = createApp({
+    auth: { mode: auth, isSecure },
+    manager,
+    serverStartedAt,
+  })
+
+  // Build a node http.Server with Hono's request listener so we can attach
+  // our own WS upgrade handler to the same socket.
+  const httpServer = createServer(getRequestListener(app.fetch))
+  attachWsServer(httpServer, {
+    fanout,
+    manager,
+    auth: { mode: auth, isSecure },
+    serverStartedAt,
+  })
+
+  await new Promise<void>((resolve) => {
+    httpServer.listen(port, host, () => resolve())
+  })
+
+  console.log(`sgent server listening on http://${host}:${port}  auth=${auth.kind}`)
+
+  return {
+    port,
+    close: async () => {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+      await manager.shutdown()
+      await orchestrator.shutdown()
+    },
+  }
+}
+
+// Entry point: this file is the dev/start target. Tests import the building
+// blocks (createApp, SessionManager, etc.) from their own modules, not from
+// here, so unconditional boot is safe.
+start().catch((err) => {
+  console.error('[fatal]', err)
+  process.exit(1)
+})
+
+let shuttingDown = false
+const shutdown = (): void => {
+  if (shuttingDown) return
+  shuttingDown = true
+  console.log('\nshutting down...')
+  process.exit(0)
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)

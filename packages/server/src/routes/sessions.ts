@@ -1,0 +1,78 @@
+import { Hono } from 'hono'
+import { z } from 'zod'
+import type { SessionManager } from '../sessions/manager.js'
+
+const permissionModeSchema = z.enum(['default', 'acceptEdits', 'plan', 'bypassPermissions'])
+
+export function sessionsRoutes(mgr: SessionManager): Hono {
+  const r = new Hono()
+
+  r.get('/', async (c) => {
+    return c.json(await mgr.list())
+  })
+
+  r.post('/', async (c) => {
+    let body: { title?: unknown } = {}
+    try {
+      body = await c.req.json()
+    } catch {
+      // empty body is fine
+    }
+    const title = typeof body.title === 'string' ? body.title : undefined
+    const s = await mgr.create(title)
+    return c.json(s, 201)
+  })
+
+  r.get('/:id', async (c) => {
+    const s = await mgr.get(c.req.param('id'))
+    if (!s) return c.json({ error: 'not found' }, 404)
+    return c.json(s)
+  })
+
+  r.delete('/:id', async (c) => {
+    const ok = await mgr.delete(c.req.param('id'))
+    if (!ok) return c.json({ error: 'not found' }, 404)
+    return c.json({ ok: true })
+  })
+
+  r.post('/:id/messages', async (c) => {
+    let body: { content?: unknown } = {}
+    try {
+      body = await c.req.json()
+    } catch {
+      return c.json({ error: 'invalid json' }, 400)
+    }
+    const content = body.content
+    if (typeof content !== 'string' || content.trim().length === 0) {
+      return c.json({ error: 'content (string) required' }, 400)
+    }
+    const result = await mgr.sendMessage(c.req.param('id'), content)
+    if (result.accepted) return c.json({ accepted: true }, 202)
+    if (result.reason === 'not_found') return c.json({ error: 'not found' }, 404)
+    return c.json({ error: 'turn in flight' }, 409)
+  })
+
+  r.post('/:id/abort', async (c) => {
+    const ok = mgr.abort(c.req.param('id'))
+    if (!ok) return c.json({ error: 'no in-flight turn for this session' }, 404)
+    return c.json({ ok: true }, 202)
+  })
+
+  r.patch('/:id', async (c) => {
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return c.json({ error: 'invalid json' }, 400)
+    }
+    const parsed = permissionModeSchema.safeParse((body as Record<string, unknown>)?.permissionMode)
+    if (!parsed.success) {
+      return c.json({ error: 'permissionMode must be one of: default, acceptEdits, plan, bypassPermissions' }, 400)
+    }
+    const ok = await mgr.setPermissionMode(c.req.param('id'), parsed.data)
+    if (!ok) return c.json({ error: 'not found' }, 404)
+    return c.json({ ok: true })
+  })
+
+  return r
+}

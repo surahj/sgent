@@ -1,7 +1,10 @@
 import Docker from 'dockerode'
 import type { SandboxContext } from '../types.js'
+import type { SessionRepo } from '../db/repo.js'
 import { createReadFileStateCache } from '../tools/sandbox/read-file-state.js'
 import { SandboxRpcClientImpl } from './rpc-client.js'
+import { ContainerPool, resolveInstanceId } from './pool.js'
+import { Hibernator } from './hibernation.js'
 
 const DEFAULT_IMAGE = process.env['SGENT_SANDBOX_IMAGE'] ?? 'sgent-sandbox:local'
 const READY_POLL_INTERVAL_MS = 250
@@ -11,6 +14,13 @@ export interface OrchestratorOptions {
   image?: string
   memoryBytes?: number
   cpus?: number
+  poolSize?: number
+  idleMs?: number
+  snapshotDir?: string
+  maxSnapshotBytes?: number
+  dataDir?: string
+  /** When provided, enables hibernation. Required for idle-based hibernation. */
+  sessionRepo?: SessionRepo
 }
 
 interface ContainerSession {
@@ -22,17 +32,64 @@ interface ContainerSession {
 export class SandboxOrchestrator {
   private docker = new Docker()
   private sessions = new Map<string, ContainerSession>()
-  private readonly image: string
+  readonly image: string
   private readonly memoryBytes: number
   private readonly nanoCpus: number
+  private pool: ContainerPool | null = null
+  private hibernator: Hibernator | null = null
+  /** ensureContainer lock: prevents double-restores for the same session */
+  private ensuring = new Map<string, Promise<SandboxContext>>()
 
-  constructor(opts: OrchestratorOptions = {}) {
+  constructor(private readonly opts: OrchestratorOptions = {}) {
     this.image = opts.image ?? DEFAULT_IMAGE
     this.memoryBytes = opts.memoryBytes ?? 2 * 1024 * 1024 * 1024
     this.nanoCpus = (opts.cpus ?? 2) * 1_000_000_000
   }
 
-  /** Sweep any leaked sgent-managed containers (from a prior crashed orchestrator). */
+  /**
+   * One-time boot: sweep stale containers, start pool, start hibernator.
+   * Called once by the server entrypoint or tests.
+   */
+  async boot(dataDir = 'data'): Promise<void> {
+    const poolSize = this.opts.poolSize ?? parseInt(process.env['SGENT_POOL_SIZE'] ?? '2', 10)
+    const idleMs = this.opts.idleMs ?? parseInt(process.env['SGENT_HIBERNATE_IDLE_MS'] ?? '600000', 10)
+    const snapshotDir = this.opts.snapshotDir ?? (process.env['SGENT_SNAPSHOT_DIR'] ?? `${dataDir}/snapshots`)
+    const maxSnapshotBytes = this.opts.maxSnapshotBytes ?? parseInt(process.env['SGENT_SNAPSHOT_MAX_BYTES'] ?? '104857600', 10)
+
+    const instanceId = resolveInstanceId(dataDir)
+
+    if (poolSize > 0) {
+      this.pool = new ContainerPool({
+        size: poolSize,
+        image: this.image,
+        instanceId,
+        docker: this.docker,
+        memoryBytes: this.memoryBytes,
+        nanoCpus: this.nanoCpus,
+      })
+      await this.pool.start()
+    }
+
+    if (this.opts.sessionRepo && idleMs > 0) {
+      this.hibernator = new Hibernator({
+        docker: this.docker,
+        repo: this.opts.sessionRepo,
+        idleMs,
+        snapshotDir,
+        maxSnapshotBytes,
+        onHibernated: (sessionId) => {
+          const s = this.sessions.get(sessionId)
+          if (s) {
+            s.ctx.rpcClient?.close()
+            this.sessions.delete(sessionId)
+          }
+        },
+      })
+      this.hibernator.start()
+    }
+  }
+
+  /** Sweep any leaked sgent-managed containers from a prior crashed process. */
   async cleanupStale(): Promise<number> {
     const containers = await this.docker.listContainers({
       all: true,
@@ -54,8 +111,75 @@ export class SandboxOrchestrator {
     return removed
   }
 
+  /**
+   * Ensure a live container exists for the session. Handles three cases:
+   *   1. Already running in memory → return existing ctx
+   *   2. Session is hibernated in DB → restore from snapshot
+   *   3. Fresh session → start a new container (using pool if warm)
+   *
+   * Concurrent calls for the same sessionId share a single Promise.
+   */
+  async ensureContainer(sessionId: string): Promise<SandboxContext> {
+    const existing = this.sessions.get(sessionId)
+    if (existing) return existing.ctx
+
+    const inFlight = this.ensuring.get(sessionId)
+    if (inFlight) return inFlight
+
+    const p = this._doEnsure(sessionId)
+    this.ensuring.set(sessionId, p)
+    try {
+      return await p
+    } finally {
+      this.ensuring.delete(sessionId)
+    }
+  }
+
+  private async _doEnsure(sessionId: string): Promise<SandboxContext> {
+    // Check DB status for hibernated sessions
+    const dbRow = this.opts.sessionRepo?.get(sessionId)
+    if (dbRow?.status === 'hibernated' && this.hibernator) {
+      // Restore: start a fresh container then pipe snapshot in
+      await this.hibernator.restore(sessionId, async () => {
+        await this.startSession(sessionId)
+        const s = this.sessions.get(sessionId)!
+        return { containerId: s.containerId }
+      })
+      // startSession already registered in this.sessions
+      const s = this.sessions.get(sessionId)
+      if (s) return s.ctx
+    }
+
+    return this.startSession(sessionId)
+  }
+
+  /** Signal activity for a session — resets the idle hibernation timer. */
+  trackActivity(sessionId: string): void {
+    this.hibernator?.trackActivity(sessionId)
+  }
+
+  /**
+   * Explicitly hibernate a session (e.g. on user request or in tests).
+   * Cleans up in-memory state via the onHibernated callback.
+   */
+  async hibernateSession(sessionId: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const s = this.sessions.get(sessionId)
+    if (!s) return { ok: false, reason: 'session not active' }
+    if (!this.hibernator) return { ok: false, reason: 'hibernation not configured' }
+    return this.hibernator.hibernate(sessionId, s.containerId)
+  }
+
   async startSession(sessionId: string): Promise<SandboxContext> {
     const ac = new AbortController()
+
+    // Try to reuse a warm container (image layers already loaded)
+    const warm = this.pool?.acquire()
+
+    // Kill the warm container (it used tmpfs /workspace) and start a proper
+    // session container with a named volume. The benefit: image layers cached.
+    if (warm) {
+      void this.killById(warm.id) // fire-and-forget; don't block session start
+    }
 
     const container = await this.docker.createContainer({
       Image: this.image,
@@ -67,13 +191,11 @@ export class SandboxOrchestrator {
       },
       ExposedPorts: { '7700/tcp': {} },
       HostConfig: {
-        // Empty HostPort tells Docker to pick a free port on the host
         PortBindings: { '7700/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }] },
         Memory: this.memoryBytes,
         NanoCpus: this.nanoCpus,
         SecurityOpt: ['no-new-privileges'],
-        // CapDrop ALL is too aggressive (would break apt-installed binaries);
-        // start with default capability set, tighten in v0.3 hardening pass
+        Binds: [`sgent-ws-${sessionId}:/workspace`],
       },
     })
 
@@ -81,14 +203,13 @@ export class SandboxOrchestrator {
       await container.start()
       const info = await container.inspect()
       const portInfo = info.NetworkSettings.Ports['7700/tcp']
-      const portStr = portInfo && portInfo[0] ? portInfo[0].HostPort : null
+      const portStr = portInfo?.[0]?.HostPort
       const hostPort = portStr ? parseInt(portStr, 10) : NaN
       if (!hostPort || Number.isNaN(hostPort)) {
         throw new Error('container did not expose RPC port')
       }
 
       const rpcClient = await this.waitForRpc('127.0.0.1', hostPort)
-
       const ctx: SandboxContext = {
         type: 'sandbox-rpc',
         rpcClient,
@@ -97,9 +218,14 @@ export class SandboxOrchestrator {
       }
 
       this.sessions.set(sessionId, { containerId: container.id, hostPort, ctx })
+
+      // Register with hibernator for idle tracking
+      if (this.hibernator) {
+        this.hibernator.track(sessionId, container.id)
+      }
+
       return ctx
     } catch (err) {
-      // Cleanup on failure so we don't leak the container
       try {
         await container.stop({ t: 1 }).catch(() => undefined)
         await container.remove({ force: true })
@@ -112,30 +238,61 @@ export class SandboxOrchestrator {
 
   async endSession(sessionId: string): Promise<void> {
     const s = this.sessions.get(sessionId)
+    this.hibernator?.untrack(sessionId)
     if (!s) return
     s.ctx.rpcClient?.close()
-    const c = this.docker.getContainer(s.containerId)
+    await this.killById(s.containerId)
+    // Remove the named workspace volume
     try {
-      await c.stop({ t: 5 })
-    } catch {
-      // may already be stopped
-    }
-    try {
-      await c.remove({ force: true })
+      await this.docker.getVolume(`sgent-ws-${sessionId}`).remove()
     } catch {
       // best effort
     }
     this.sessions.delete(sessionId)
   }
 
-  /** For introspection — returns the host port a session is reachable on. */
+  /** Full teardown for a deleted session — container + volume + snapshot. */
+  async destroySession(sessionId: string): Promise<void> {
+    await this.endSession(sessionId)
+    // Remove snapshot if one exists
+    if (this.opts.sessionRepo) {
+      const row = this.opts.sessionRepo.get(sessionId)
+      if (row?.snapshotPath) {
+        try {
+          const { unlinkSync } = await import('node:fs')
+          unlinkSync(row.snapshotPath)
+        } catch {
+          // best effort
+        }
+      }
+    }
+  }
+
+  poolStatus(): { warm: number; capacity: number } {
+    return this.pool?.status() ?? { warm: 0, capacity: 0 }
+  }
+
   getHostPort(sessionId: string): number | undefined {
     return this.sessions.get(sessionId)?.hostPort
   }
 
-  /** For introspection — list active session IDs. */
   activeSessions(): string[] {
     return [...this.sessions.keys()]
+  }
+
+  async shutdown(): Promise<void> {
+    this.hibernator?.stop()
+    await this.pool?.stop()
+  }
+
+  private async killById(containerId: string): Promise<void> {
+    try {
+      const c = this.docker.getContainer(containerId)
+      await c.stop({ t: 5 }).catch(() => undefined)
+      await c.remove({ force: true })
+    } catch {
+      // best effort
+    }
   }
 
   private async waitForRpc(host: string, port: number): Promise<SandboxRpcClientImpl> {
@@ -152,3 +309,4 @@ export class SandboxOrchestrator {
     throw new Error(`RPC agent at ${host}:${port} did not become ready: ${reason}`)
   }
 }
+

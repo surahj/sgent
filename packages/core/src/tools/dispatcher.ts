@@ -1,4 +1,6 @@
 import type { ContentBlock, SandboxContext } from '../types.js'
+import type { ResolverContext } from '../permissions/resolver.js'
+import { resolvePermission } from '../permissions/resolver.js'
 import type { ToolRegistry } from './registry.js'
 
 export interface PendingToolCall {
@@ -11,14 +13,13 @@ export async function dispatchToolCalls(
   calls: PendingToolCall[],
   registry: ToolRegistry,
   ctx: SandboxContext,
+  resolverCtx?: ResolverContext,
 ): Promise<ContentBlock[]> {
   const safe: PendingToolCall[] = []
   const unsafe: PendingToolCall[] = []
 
   for (const call of calls) {
     const tool = registry.get(call.name)
-    // Unknown tools are routed to the serial path so executeOne can return
-    // a structured error without racing other concurrent calls.
     if (!tool || !tool.isConcurrencySafe(call.input)) {
       unsafe.push(call)
     } else {
@@ -26,7 +27,7 @@ export async function dispatchToolCalls(
     }
   }
 
-  const safeResults = await Promise.all(safe.map((c) => executeOne(c, registry, ctx)))
+  const safeResults = await Promise.all(safe.map((c) => executeOne(c, registry, ctx, resolverCtx)))
 
   const unsafeResults: ContentBlock[] = []
   for (const call of unsafe) {
@@ -34,7 +35,7 @@ export async function dispatchToolCalls(
       unsafeResults.push(makeErrorResult(call.id, 'aborted'))
       continue
     }
-    unsafeResults.push(await executeOne(call, registry, ctx))
+    unsafeResults.push(await executeOne(call, registry, ctx, resolverCtx))
   }
 
   return [...safeResults, ...unsafeResults]
@@ -44,6 +45,7 @@ async function executeOne(
   call: PendingToolCall,
   registry: ToolRegistry,
   ctx: SandboxContext,
+  resolverCtx?: ResolverContext,
 ): Promise<ContentBlock> {
   const tool = registry.get(call.name)
   if (!tool) {
@@ -55,11 +57,19 @@ async function executeOne(
     return makeErrorResult(call.id, `Invalid input: ${parsed.error.message}`)
   }
 
-  // v0.1: only 'bypass' permission mode wired — checkPermissions returning
-  // 'deny' still rejects; everything else passes through.
-  const permission = tool.checkPermissions(parsed.data, ctx)
-  if (permission === 'deny') {
-    return makeErrorResult(call.id, `Permission denied for tool: ${call.name}`)
+  // Permission resolution — full chain when resolverCtx provided; fall back to
+  // tool.checkPermissions() directly when running in bypassPermissions contexts
+  // (CLI, tests) that don't supply a resolver.
+  if (resolverCtx) {
+    const resolution = await resolvePermission(tool, parsed.data, resolverCtx)
+    if (resolution.kind === 'deny') {
+      return makeErrorResult(call.id, `Permission denied: ${resolution.reason ?? tool.name}`)
+    }
+  } else {
+    // Legacy path: no resolver context — respect explicit tool denials only.
+    if (tool.checkPermissions(parsed.data, ctx) === 'deny') {
+      return makeErrorResult(call.id, `Permission denied for tool: ${tool.name}`)
+    }
   }
 
   try {

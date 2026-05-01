@@ -6,11 +6,16 @@
   "main": "./src/index.ts",
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "smoke": "tsx src/db/__smoke.ts",
+    "smoke:permissions": "tsx src/permissions/__smoke.ts",
+    "smoke:pool": "tsx src/sandbox/__smoke-pool.ts",
+    "smoke:hibernate": "tsx src/sandbox/__smoke-hibernate.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.91.1",
     "@sgent/sandbox-rpc": "workspace:*",
+    "better-sqlite3": "^12.9.0",
     "dockerode": "^4.0.0",
     "lru-cache": "^10.4.0",
     "ws": "^8.20.0",
@@ -18,6 +23,7 @@
     "zod-to-json-schema": "^3.23.0"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
     "@types/dockerode": "^3.3.29",
     "@types/ws": "^8.18.1"
   }

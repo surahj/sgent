@@ -9,6 +9,7 @@ import type {
 } from '../types.js'
 import { dispatchToolCalls, type PendingToolCall } from '../tools/dispatcher.js'
 import type { ToolRegistry } from '../tools/registry.js'
+import type { ResolverContext } from '../permissions/resolver.js'
 import { SYSTEM_PROMPT } from './system-prompt.js'
 
 export interface AgentLoopOptions {
@@ -16,6 +17,7 @@ export interface AgentLoopOptions {
   provider: LLMProvider
   registry: ToolRegistry
   ctx: SandboxContext
+  resolverCtx?: ResolverContext
   model?: string
   maxTurns?: number
 }
@@ -34,6 +36,7 @@ export async function* agentLoop(
     provider,
     registry,
     ctx,
+    resolverCtx,
     model = 'claude-sonnet-4-6',
     maxTurns = 50,
   } = options
@@ -151,7 +154,7 @@ export async function* agentLoop(
       input: parseToolInput(c.jsonAccum),
     }))
 
-    const resultBlocks = await dispatchToolCalls(pendingCalls, registry, ctx)
+    const resultBlocks = await dispatchToolCalls(pendingCalls, registry, ctx, resolverCtx)
 
     for (const block of resultBlocks) {
       if (block.type !== 'tool_result') continue

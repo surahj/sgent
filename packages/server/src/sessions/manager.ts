@@ -1,0 +1,530 @@
+import {
+  agentLoop,
+  appendUserMessage,
+  createSession as createCoreSession,
+  DEFAULT_PROJECT_ID,
+  defaultSessionState,
+  type AgentEvent,
+  type ContentBlock,
+  type Db,
+  type LLMProvider,
+  type Message,
+  type MessageRepo,
+  type PermissionMode,
+  type ProjectRepo,
+  type PromptResponse,
+  type ResolverContext,
+  type Rule,
+  type RuleRow,
+  type SandboxContext,
+  type SandboxOrchestrator,
+  type Session,
+  type SessionRepo,
+  type SessionState,
+  type ToolRegistry,
+} from '@sgent/core'
+import type { SessionFanout } from '../ws/fanout.js'
+import type { PromptRequest } from '@sgent/core'
+
+export interface SessionListing {
+  id: string
+  title: string
+  createdAt: number
+  lastTurnAt: number
+  status: 'idle' | 'running' | 'error' | 'hibernated'
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalCacheReadTokens: number
+}
+
+export interface SessionDetail extends SessionListing {
+  messages: Session['messages']
+  permissionMode: PermissionMode
+}
+
+interface ManagedSession {
+  core: Session
+  title: string
+  createdAt: number
+  lastTurnAt: number
+  status: 'idle' | 'running' | 'error' | 'hibernated'
+  ctx: SandboxContext | null
+  turn: number
+  persistedFrom: number
+  state: SessionState
+}
+
+export type SendMessageResult =
+  | { accepted: true }
+  | { accepted: false; reason: 'turn_in_flight' | 'not_found' }
+
+export interface PersistenceDeps {
+  db: Db
+  projects: ProjectRepo
+  sessions: SessionRepo
+  messages: MessageRepo
+  rules: import('@sgent/core').PermissionRuleRepo
+}
+
+export interface SessionManagerOptions {
+  fanout: SessionFanout
+  orchestrator: SandboxOrchestrator
+  provider: LLMProvider
+  registry: ToolRegistry
+  persistence?: PersistenceDeps
+  ctxFactory?: (sessionId: string) => Promise<SandboxContext>
+  serverStartedAt?: number
+}
+
+function ruleRowToRule(row: RuleRow): Rule {
+  return {
+    id: row.id,
+    scope: row.scope,
+    scopeId: row.scopeId,
+    tool: row.tool,
+    pattern: row.pattern,
+    decision: row.decision,
+  }
+}
+
+export class SessionManager {
+  private sessions = new Map<string, ManagedSession>()
+  private inFlight = new Set<string>()
+  private hydrated = new Set<string>()
+  /** promptId → resolve callback */
+  private pendingPrompts = new Map<string, (r: PromptResponse) => void>()
+  private readonly serverStartedAt: number
+
+  constructor(private readonly opts: SessionManagerOptions) {
+    this.serverStartedAt = opts.serverStartedAt ?? Date.now()
+  }
+
+  boot(): { resetCount: number } {
+    const p = this.opts.persistence
+    if (!p) return { resetCount: 0 }
+    p.projects.upsert(DEFAULT_PROJECT_ID, 'Default')
+    const resetCount = p.sessions.resetRunningToIdle()
+    return { resetCount }
+  }
+
+  async create(title?: string): Promise<SessionListing> {
+    const cleanTitle = title?.trim() || 'Untitled session'
+    const p = this.opts.persistence
+
+    let id: string
+    let createdAt: number
+    let state = defaultSessionState()
+
+    if (p) {
+      const row = p.sessions.create({
+        projectId: DEFAULT_PROJECT_ID,
+        title: cleanTitle,
+        state,
+      })
+      id = row.id
+      createdAt = row.createdAt
+      state = row.state
+    } else {
+      const core = createCoreSession('__placeholder__')
+      id = core.id
+      createdAt = Date.now()
+    }
+
+    const core = createCoreSession('__placeholder__')
+    core.id = id
+    core.messages = []
+    core.permissionMode = state.permissionMode
+    core.totalInputTokens = state.cost.input
+    core.totalOutputTokens = state.cost.output
+    core.totalCacheReadTokens = state.cost.cacheRead
+
+    const ms: ManagedSession = {
+      core,
+      title: cleanTitle,
+      createdAt,
+      lastTurnAt: createdAt,
+      status: 'idle',
+      ctx: null,
+      turn: 0,
+      persistedFrom: 0,
+      state,
+    }
+    this.sessions.set(id, ms)
+    this.hydrated.add(id)
+    return this.toListing(id, ms)
+  }
+
+  async get(id: string): Promise<SessionDetail | undefined> {
+    const ms = await this.hydrate(id)
+    if (!ms) return undefined
+    return {
+      ...this.toListing(id, ms),
+      messages: ms.core.messages,
+      permissionMode: ms.core.permissionMode,
+    }
+  }
+
+  async list(): Promise<SessionListing[]> {
+    const p = this.opts.persistence
+    if (!p) {
+      return [...this.sessions.entries()]
+        .map(([id, ms]) => this.toListing(id, ms))
+        .sort((a, b) => b.lastTurnAt - a.lastTurnAt)
+    }
+    return p.sessions.list().map((row) => {
+      const inMem = this.sessions.get(row.id)
+      const status = inMem?.status ?? (row.status === 'running' ? 'idle' : (row.status as SessionListing['status']))
+      return {
+        id: row.id,
+        title: row.title,
+        createdAt: row.createdAt,
+        lastTurnAt: row.updatedAt,
+        status,
+        totalInputTokens: row.state.cost.input,
+        totalOutputTokens: row.state.cost.output,
+        totalCacheReadTokens: row.state.cost.cacheRead,
+      }
+    })
+  }
+
+  async delete(id: string): Promise<boolean> {
+    const p = this.opts.persistence
+    let existedInDb = false
+    if (p) {
+      existedInDb = p.sessions.delete(id)
+    }
+    const ms = this.sessions.get(id)
+    if (ms || existedInDb) {
+      // Cancel any pending permission prompts for this session
+      this.cancelPendingPromptsForSession(id, ms)
+      this.sessions.delete(id)
+      this.hydrated.delete(id)
+      this.opts.fanout.clear(id)
+      if (ms?.ctx) {
+        try {
+          await this.opts.orchestrator.endSession(id)
+        } catch {
+          // best effort
+        }
+      }
+      return true
+    }
+    return false
+  }
+
+  abort(id: string): boolean {
+    const ms = this.sessions.get(id)
+    if (!ms) return false
+    if (!this.inFlight.has(id)) return false
+    ms.core.abortController.abort()
+    return true
+  }
+
+  /** Route a permission:decision from the WS client to the waiting resolver. */
+  resolvePrompt(promptId: string, response: PromptResponse): boolean {
+    const handler = this.pendingPrompts.get(promptId)
+    if (!handler) return false
+    this.pendingPrompts.delete(promptId)
+    handler(response)
+    return true
+  }
+
+  /** Update the permission mode for a session mid-conversation. */
+  async setPermissionMode(id: string, mode: PermissionMode): Promise<boolean> {
+    const ms = await this.hydrate(id)
+    if (!ms) return false
+    ms.core.permissionMode = mode
+    ms.state.permissionMode = mode
+    const p = this.opts.persistence
+    if (p) {
+      p.sessions.updateState(id, ms.state, ms.lastTurnAt)
+    }
+    return true
+  }
+
+  async sendMessage(id: string, content: string): Promise<SendMessageResult> {
+    const ms = await this.hydrate(id)
+    if (!ms) return { accepted: false, reason: 'not_found' }
+    if (this.inFlight.has(id)) return { accepted: false, reason: 'turn_in_flight' }
+
+    this.inFlight.add(id)
+    ms.status = 'running'
+    if (this.opts.persistence) this.opts.persistence.sessions.setStatus(id, 'running')
+
+    // Signal activity before starting so the hibernator doesn't race
+    this.opts.orchestrator.trackActivity(id)
+
+    if (!ms.ctx) {
+      try {
+        ms.ctx = this.opts.ctxFactory
+          ? await this.opts.ctxFactory(id)
+          : await this.opts.orchestrator.ensureContainer(id)
+      } catch (err) {
+        this.inFlight.delete(id)
+        ms.status = 'error'
+        if (this.opts.persistence) this.opts.persistence.sessions.setStatus(id, 'error')
+        this.opts.fanout.publish(id, {
+          type: 'error',
+          message: err instanceof Error ? err.message : String(err),
+          recoverable: false,
+        })
+        return { accepted: true }
+      }
+    }
+
+    appendUserMessage(ms.core, content)
+    this.persistTail(id, ms)
+
+    ms.core.abortController = new AbortController()
+    ms.ctx.abortSignal = ms.core.abortController.signal
+
+    void this.runTurn(id, ms)
+    return { accepted: true }
+  }
+
+  isInFlight(id: string): boolean {
+    return this.inFlight.has(id)
+  }
+
+  private buildResolverCtx(id: string, ms: ManagedSession): ResolverContext {
+    const p = this.opts.persistence
+    const rules: Rule[] = p
+      ? p.rules.list().map(ruleRowToRule)
+      : []
+
+    const fanout = this.opts.fanout
+    const serverStartedAt = this.serverStartedAt
+
+    const prompt = (req: PromptRequest): Promise<PromptResponse> => {
+      // Publish user-facing permission:prompt to the fanout
+      fanout.publish(id, {
+        type: 'permission:prompt',
+        promptId: req.promptId,
+        tool: req.tool,
+        input: req.input,
+        reason: req.reason,
+        serverStartedAt,
+      })
+      // Also emit as an agent event (audit trail in message history)
+      fanout.publish(id, {
+        type: 'agent',
+        event: {
+          type: 'permission:requested',
+          promptId: req.promptId,
+          tool: req.tool,
+          input: req.input,
+          reason: req.reason,
+        } satisfies AgentEvent,
+      })
+
+      return new Promise<PromptResponse>((resolve) => {
+        const timeoutMs = 300_000 // 5 minutes
+        const signal = ms.core.abortController.signal
+
+        const finish = (response: PromptResponse) => {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', onAbort)
+          resolve(response)
+        }
+
+        const onAbort = () => {
+          this.pendingPrompts.delete(req.promptId)
+          fanout.publish(id, {
+            type: 'agent',
+            event: { type: 'permission:timeout', promptId: req.promptId } satisfies AgentEvent,
+          })
+          finish({ decision: 'deny' })
+        }
+
+        const timer = setTimeout(() => {
+          this.pendingPrompts.delete(req.promptId)
+          signal.removeEventListener('abort', onAbort)
+          fanout.publish(id, {
+            type: 'agent',
+            event: { type: 'permission:timeout', promptId: req.promptId } satisfies AgentEvent,
+          })
+          resolve({ decision: 'deny' })
+        }, timeoutMs)
+
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        this.pendingPrompts.set(req.promptId, finish)
+      })
+    }
+
+    const persistRule: ResolverContext['persistRule'] = (input) => {
+      if (!p) return
+      // Append the new rule and update the live rules list so subsequent
+      // calls in this turn see it immediately.
+      const row = p.rules.add({
+        scope: input.scope,
+        scopeId: input.scopeId ?? null,
+        tool: input.tool,
+        pattern: input.pattern ?? null,
+        decision: input.decision,
+      })
+      rules.push(ruleRowToRule(row))
+    }
+
+    return {
+      sessionId: id,
+      projectId: DEFAULT_PROJECT_ID,
+      mode: ms.core.permissionMode,
+      rules,
+      prompt,
+      persistRule,
+      signal: ms.core.abortController.signal,
+    }
+  }
+
+  private cancelPendingPromptsForSession(id: string, ms: ManagedSession | undefined): void {
+    // Abort controller may already be aborted; if not, the prompts will clean
+    // themselves up via the abort listener.  For sessions being deleted we
+    // forcefully resolve any pending prompts as 'deny'.
+    for (const [promptId, handler] of this.pendingPrompts) {
+      // We don't know which promptId belongs to which session from the map alone
+      // (no session association stored). Best-effort: abort the controller.
+      void promptId
+      void handler
+    }
+    if (ms) {
+      ms.core.abortController.abort()
+    }
+  }
+
+  private async hydrate(id: string): Promise<ManagedSession | undefined> {
+    const cached = this.sessions.get(id)
+    if (cached) return cached
+    if (this.hydrated.has(id)) return undefined
+    const p = this.opts.persistence
+    if (!p) return undefined
+    const row = p.sessions.get(id)
+    if (!row) {
+      this.hydrated.add(id)
+      return undefined
+    }
+    const messages = p.messages.listForSession(id).map<Message>((m) => ({
+      role: m.role === 'tool' ? 'user' : (m.role as 'user' | 'assistant'),
+      content: m.content,
+    }))
+    const core = createCoreSession('__placeholder__')
+    core.id = id
+    core.messages = messages
+    core.permissionMode = row.state.permissionMode
+    core.totalInputTokens = row.state.cost.input
+    core.totalOutputTokens = row.state.cost.output
+    core.totalCacheReadTokens = row.state.cost.cacheRead
+
+    const ms: ManagedSession = {
+      core,
+      title: row.title,
+      createdAt: row.createdAt,
+      lastTurnAt: row.updatedAt,
+      status: row.status === 'running' ? 'idle' : (row.status as ManagedSession['status']),
+      ctx: null,
+      turn: p.messages.maxPosition(id).turn,
+      persistedFrom: messages.length,
+      state: row.state,
+    }
+    this.sessions.set(id, ms)
+    this.hydrated.add(id)
+    return ms
+  }
+
+  private persistTail(id: string, ms: ManagedSession): void {
+    const p = this.opts.persistence
+    if (!p) return
+    const tail = ms.core.messages.slice(ms.persistedFrom)
+    if (tail.length === 0) return
+    p.db.transaction(() => {
+      let ord = 0
+      for (const msg of tail) {
+        const role = roleForPersist(msg.role, msg.content)
+        p.messages.append({
+          sessionId: id,
+          turn: ms.turn,
+          ord,
+          role,
+          content: msg.content,
+        })
+        ord++
+      }
+    })
+    ms.persistedFrom = ms.core.messages.length
+  }
+
+  private async runTurn(id: string, ms: ManagedSession): Promise<void> {
+    if (!ms.ctx) return
+    const fanout = this.opts.fanout
+    ms.turn++
+    try {
+      const resolverCtx = this.buildResolverCtx(id, ms)
+      const gen = agentLoop({
+        session: ms.core,
+        provider: this.opts.provider,
+        registry: this.opts.registry,
+        ctx: ms.ctx,
+        resolverCtx,
+      })
+      let result: IteratorResult<AgentEvent, unknown>
+      while (!(result = await gen.next()).done) {
+        fanout.publish(id, { type: 'agent', event: result.value })
+      }
+      ms.lastTurnAt = Date.now()
+      ms.status = 'idle'
+    } catch (err) {
+      ms.status = 'error'
+      fanout.publish(id, {
+        type: 'error',
+        message: err instanceof Error ? err.message : String(err),
+        recoverable: false,
+      })
+    } finally {
+      this.inFlight.delete(id)
+      this.persistTail(id, ms)
+      const p = this.opts.persistence
+      if (p) {
+        ms.state.cost.input = ms.core.totalInputTokens
+        ms.state.cost.output = ms.core.totalOutputTokens
+        ms.state.cost.cacheRead = ms.core.totalCacheReadTokens
+        ms.state.permissionMode = ms.core.permissionMode
+        p.sessions.updateState(id, ms.state, ms.lastTurnAt)
+        p.sessions.setStatus(id, ms.status === 'running' ? 'idle' : ms.status, ms.lastTurnAt)
+      }
+    }
+  }
+
+  private toListing(id: string, ms: ManagedSession): SessionListing {
+    return {
+      id,
+      title: ms.title,
+      createdAt: ms.createdAt,
+      lastTurnAt: ms.lastTurnAt,
+      status: ms.status,
+      totalInputTokens: ms.core.totalInputTokens,
+      totalOutputTokens: ms.core.totalOutputTokens,
+      totalCacheReadTokens: ms.core.totalCacheReadTokens,
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    for (const [id, ms] of this.sessions) {
+      if (ms.ctx) {
+        try {
+          await this.opts.orchestrator.endSession(id)
+        } catch {
+          // best effort
+        }
+      }
+    }
+  }
+}
+
+function roleForPersist(role: 'user' | 'assistant', content: ContentBlock[]): 'user' | 'assistant' | 'tool' {
+  if (role === 'assistant') return 'assistant'
+  if (content.length > 0 && content.every((c) => c.type === 'tool_result')) return 'tool'
+  return 'user'
+}
