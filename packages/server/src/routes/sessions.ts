@@ -73,12 +73,26 @@ export function sessionsRoutes(mgr: SessionManager, deps?: SessionsRouteDeps): H
     } catch {
       return c.json({ error: 'invalid json' }, 400)
     }
-    const parsed = permissionModeSchema.safeParse((body as Record<string, unknown>)?.permissionMode)
-    if (!parsed.success) {
-      return c.json({ error: 'permissionMode must be one of: default, acceptEdits, plan, bypassPermissions' }, 400)
+    const b = body as Record<string, unknown>
+    const id = c.req.param('id')
+
+    if (b?.permissionMode !== undefined) {
+      const parsed = permissionModeSchema.safeParse(b.permissionMode)
+      if (!parsed.success) {
+        return c.json({ error: 'permissionMode must be one of: default, acceptEdits, plan, bypassPermissions' }, 400)
+      }
+      const ok = await mgr.setPermissionMode(id, parsed.data)
+      if (!ok) return c.json({ error: 'not found' }, 404)
     }
-    const ok = await mgr.setPermissionMode(c.req.param('id'), parsed.data)
-    if (!ok) return c.json({ error: 'not found' }, 404)
+
+    if (b?.title !== undefined) {
+      if (typeof b.title !== 'string') {
+        return c.json({ error: 'title must be a string' }, 400)
+      }
+      const ok = await mgr.renameSession(id, b.title)
+      if (!ok) return c.json({ error: 'not found' }, 404)
+    }
+
     return c.json({ ok: true })
   })
 

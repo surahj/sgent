@@ -229,6 +229,18 @@ export class SessionManager {
     return true
   }
 
+  /** Update the title for a session. */
+  async renameSession(id: string, title: string): Promise<boolean> {
+    const ms = await this.hydrate(id)
+    if (!ms) return false
+    const cleanTitle = title.trim() || 'Untitled session'
+    ms.title = cleanTitle
+    const p = this.opts.persistence
+    if (p) p.sessions.setTitle(id, cleanTitle)
+    this.opts.fanout.publish(id, { type: 'session:renamed', sessionId: id, title: cleanTitle })
+    return true
+  }
+
   /** Update the permission mode for a session mid-conversation. */
   async setPermissionMode(id: string, mode: PermissionMode): Promise<boolean> {
     const ms = await this.hydrate(id)
@@ -270,6 +282,15 @@ export class SessionManager {
         })
         return { accepted: true }
       }
+    }
+
+    // Auto-title from first message
+    if (ms.title === 'Untitled session' && ms.core.messages.length === 0) {
+      const autoTitle = content.replace(/\n/g, ' ').trim().slice(0, 60) || 'Untitled session'
+      ms.title = autoTitle
+      const p = this.opts.persistence
+      if (p) p.sessions.setTitle(id, autoTitle)
+      this.opts.fanout.publish(id, { type: 'session:renamed', sessionId: id, title: autoTitle })
     }
 
     appendUserMessage(ms.core, content)

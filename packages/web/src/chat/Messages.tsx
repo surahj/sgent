@@ -82,6 +82,14 @@ export function Messages() {
                 {TURN_REASON_LABELS[item.reason] ?? item.reason}
               </div>
             )
+          case 'divider':
+            return (
+              <div key={item.id} className="flex items-center gap-2 my-3 select-none">
+                <div className="flex-1 h-px bg-neutral-800" />
+                <span className="text-neutral-600 text-xs shrink-0">Previous conversation</span>
+                <div className="flex-1 h-px bg-neutral-800" />
+              </div>
+            )
           case 'system':
             return (
               <div

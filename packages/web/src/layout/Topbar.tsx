@@ -11,9 +11,12 @@ const MODE_LABELS: Record<string, string> = {
 }
 
 export function Topbar() {
-  const { current, sessions, newSession, logout } = useStore()
+  const { current, sessions, newSession, logout, renameSession, deleteSession } = useStore()
   const navigate = useNavigate()
   const [savingMode, setSavingMode] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [titleDraft, setTitleDraft] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState(false)
 
   async function handleNew() {
     const id = await newSession()
@@ -35,25 +38,110 @@ export function Topbar() {
     }
   }
 
-  return (
-    <header className="h-10 flex items-center gap-3 px-4 bg-neutral-900 border-b border-neutral-800 shrink-0">
-      <span className="text-blue-400 font-semibold text-sm tracking-wide">sgent</span>
+  function startEdit() {
+    if (!current) return
+    setTitleDraft(current.title)
+    setEditing(true)
+    setConfirmDelete(false)
+  }
 
-      {/* Session picker */}
-      <select
-        className="flex-1 max-w-64 bg-neutral-800 text-neutral-200 text-sm rounded px-2 py-0.5 border border-neutral-700 focus:outline-none focus:border-blue-500"
-        value={current?.id ?? ''}
-        onChange={(e) => { if (e.target.value) navigate(`/sessions/${e.target.value}`) }}
-      >
-        {!current && <option value="">— select session —</option>}
-        {sessions.map((s) => (
-          <option key={s.id} value={s.id}>{s.title || s.id.slice(0, 8)}</option>
-        ))}
-      </select>
+  async function commitEdit() {
+    if (!current) { setEditing(false); return }
+    const trimmed = titleDraft.trim()
+    if (trimmed && trimmed !== current.title) {
+      await renameSession(current.id, trimmed)
+    }
+    setEditing(false)
+  }
+
+  function cancelEdit() {
+    setEditing(false)
+  }
+
+  async function handleDelete() {
+    if (!current) return
+    const nextId = await deleteSession(current.id)
+    setConfirmDelete(false)
+    navigate(nextId ? `/sessions/${nextId}` : '/')
+  }
+
+  const isUntitled = current?.title === 'Untitled session'
+
+  return (
+    <header className="h-10 flex items-center gap-2 px-4 bg-neutral-900 border-b border-neutral-800 shrink-0">
+      <span className="text-blue-400 font-semibold text-sm tracking-wide shrink-0">sgent</span>
+
+      {editing ? (
+        <input
+          autoFocus
+          value={titleDraft}
+          onChange={(e) => setTitleDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void commitEdit()
+            if (e.key === 'Escape') cancelEdit()
+          }}
+          onBlur={() => void commitEdit()}
+          className="flex-1 max-w-64 bg-neutral-800 text-neutral-100 text-sm rounded px-2 py-0.5 border border-blue-500 focus:outline-none"
+        />
+      ) : (
+        <select
+          className="flex-1 max-w-64 bg-neutral-800 text-neutral-200 text-sm rounded px-2 py-0.5 border border-neutral-700 focus:outline-none focus:border-blue-500"
+          value={current?.id ?? ''}
+          onChange={(e) => { if (e.target.value) navigate(`/sessions/${e.target.value}`) }}
+        >
+          {!current && <option value="">— select session —</option>}
+          {sessions.map((s) => (
+            <option key={s.id} value={s.id} className={s.title === 'Untitled session' ? 'text-neutral-500' : ''}>
+              {s.title || s.id.slice(0, 8)}
+            </option>
+          ))}
+        </select>
+      )}
+
+      {/* Rename button — only when not already editing */}
+      {current && !editing && (
+        <button
+          onClick={startEdit}
+          aria-label="Rename session"
+          title="Rename session"
+          className={`text-sm px-1 rounded hover:bg-neutral-700 ${isUntitled ? 'text-neutral-500' : 'text-neutral-400'}`}
+        >
+          ✏️
+        </button>
+      )}
+
+      {/* Delete button / inline confirm */}
+      {current && !editing && !confirmDelete && (
+        <button
+          onClick={() => setConfirmDelete(true)}
+          aria-label="Delete session"
+          title="Delete session"
+          className="text-sm px-1 rounded text-neutral-500 hover:text-red-400 hover:bg-neutral-700"
+        >
+          🗑
+        </button>
+      )}
+      {confirmDelete && (
+        <span className="flex items-center gap-1 shrink-0">
+          <span className="text-xs text-red-400">Delete?</span>
+          <button
+            onClick={() => void handleDelete()}
+            className="text-xs bg-red-700 hover:bg-red-600 text-white px-2 py-0.5 rounded"
+          >
+            Delete
+          </button>
+          <button
+            onClick={() => setConfirmDelete(false)}
+            className="text-xs text-neutral-400 hover:text-neutral-200 px-1"
+          >
+            Cancel
+          </button>
+        </span>
+      )}
 
       <button
         onClick={handleNew}
-        className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-2 py-1 rounded"
+        className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-2 py-1 rounded shrink-0"
       >
         + New
       </button>
@@ -76,7 +164,7 @@ export function Topbar() {
 
       <button
         onClick={logout}
-        className="text-xs text-neutral-500 hover:text-neutral-300"
+        className="text-xs text-neutral-500 hover:text-neutral-300 shrink-0"
       >
         Sign out
       </button>

@@ -8,6 +8,7 @@ export type ChatItem =
   | { kind: 'tool_use'; id: string; toolId: string; tool: string; input: unknown; status: ChatItemStatus; result?: unknown }
   | { kind: 'turn_end'; id: string; reason: string }
   | { kind: 'system'; id: string; level: 'info' | 'warn' | 'error'; text: string }
+  | { kind: 'divider'; id: string }
 
 type AnyEvent = AgentEvent | UserMessageEvent
 
@@ -81,6 +82,11 @@ export function deriveItems(events: AnyEvent[]): ChatItem[] {
             break
           }
         }
+        break
+      }
+
+      case 'history:divider': {
+        items.push({ kind: 'divider', id: nextId() })
         break
       }
 

@@ -8,6 +8,14 @@ export interface SessionDto {
   updatedAt: string
 }
 
+// Shape returned by GET /api/sessions/:id — includes full message history
+export interface SessionDetailDto extends SessionDto {
+  messages: Array<{
+    role: 'user' | 'assistant'
+    content: Array<{ type: string; [key: string]: unknown }>
+  }>
+}
+
 export interface PermissionPromptDto {
   promptId: string
   tool: string

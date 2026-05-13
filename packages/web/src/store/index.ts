@@ -1,8 +1,9 @@
 import { randomUUID } from '../lib/uuid.js'
 import { create } from 'zustand'
-import type { SessionDto, AgentEvent, PermissionPromptDto, PermissionDecision, UserMessageEvent, DirEntry, OpenFile, PtyTab } from '../lib/types.js'
+import type { SessionDto, SessionDetailDto, AgentEvent, PermissionPromptDto, PermissionDecision, UserMessageEvent, DirEntry, OpenFile, PtyTab } from '../lib/types.js'
 import { wsClient, agentEventFromWire, promptFromWire } from '../lib/ws.js'
 import { writeToPty, disposePty } from '../terminal/ptyRegistry.js'
+import { historyEventsFromMessages } from '../lib/history.js'
 
 // Track WS listener cleanup functions to avoid leaks across selectSession calls
 let wsCleanups: (() => void)[] = []
@@ -47,6 +48,8 @@ interface SessionSlice {
   sendMessage: (content: string) => Promise<void>
   abort: () => void
   decidePermission: (decision: PermissionDecision, pattern?: string) => void
+  renameSession: (id: string, title: string) => Promise<void>
+  deleteSession: (id: string) => Promise<string | null>
 }
 
 // ── PTY ───────────────────────────────────────────────────────────────────────
@@ -168,9 +171,10 @@ export const useStore = create<Store>((set, get) => ({
     const res = await fetch(`/api/sessions/${id}`)
     if (myToken !== selectToken) return   // superseded by a newer selectSession call
     if (!res.ok) { get().addToast('Session not found', 'error'); return }
-    const s = await res.json() as SessionDto
+    const s = await res.json() as SessionDetailDto
     if (myToken !== selectToken) return   // check again after second await
-    set({ current: s, events: [], pendingPrompt: null, status: 'idle', tree: {}, openFiles: [], activeFile: null, terminals: [], activePtyId: null })
+    const historyEvents = historyEventsFromMessages(s.messages ?? [])
+    set({ current: s as unknown as SessionDto, events: historyEvents as (AgentEvent | UserMessageEvent)[], pendingPrompt: null, status: 'idle', tree: {}, openFiles: [], activeFile: null, terminals: [], activePtyId: null })
 
     wsClient.disconnect()
     wsClient.connect(id)
@@ -229,6 +233,12 @@ export const useStore = create<Store>((set, get) => ({
         return { terminals, activePtyId }
       })
     }))
+    wsCleanups.push(wsClient.on('session:renamed', (ev) => {
+      set((st) => ({
+        sessions: st.sessions.map((s) => s.id === ev.sessionId ? { ...s, title: ev.title } : s),
+        current: st.current?.id === ev.sessionId ? { ...st.current, title: ev.title } : st.current,
+      }))
+    }))
   },
 
   async newSession(title) {
@@ -255,6 +265,45 @@ export const useStore = create<Store>((set, get) => ({
   abort() {
     wsClient.send({ type: 'agent:abort' })
     set({ status: 'idle' })
+  },
+
+  async renameSession(id, title) {
+    const cleanTitle = title.trim() || 'Untitled session'
+    try {
+      const res = await fetch(`/api/sessions/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: cleanTitle }),
+      })
+      if (!res.ok) { get().addToast('Failed to rename session', 'error'); return }
+      set((st) => ({
+        sessions: st.sessions.map((s) => s.id === id ? { ...s, title: cleanTitle } : s),
+        current: st.current?.id === id ? { ...st.current, title: cleanTitle } : st.current,
+      }))
+    } catch {
+      get().addToast('Failed to rename session', 'error')
+    }
+  },
+
+  async deleteSession(id) {
+    try {
+      const res = await fetch(`/api/sessions/${id}`, { method: 'DELETE' })
+      if (!res.ok && res.status !== 404) {
+        get().addToast('Failed to delete session', 'error')
+        await get().refreshList()
+        return null
+      }
+    } catch {
+      get().addToast('Failed to delete session', 'error')
+      return null
+    }
+    const remaining = get().sessions.filter((s) => s.id !== id)
+    set({ sessions: remaining })
+    if (get().current?.id === id) {
+      set({ current: null, events: [], pendingPrompt: null, status: 'idle' })
+      wsClient.disconnect()
+    }
+    return remaining[0]?.id ?? null
   },
 
   decidePermission(decision, pattern) {
