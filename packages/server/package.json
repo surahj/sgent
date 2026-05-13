@@ -5,12 +5,12 @@
   "type": "module",
   "main": "./src/index.ts",
   "scripts": {
-    "dev": "node --watch --import tsx src/index.ts",
-    "start": "tsx src/index.ts",
+    "dev": "node --env-file=../../.env --watch --import tsx src/index.ts",
+    "start": "node --env-file=../../.env --import tsx src/index.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "smoke": "tsx src/__smoke.ts",
-    "smoke:persist": "tsx src/__smoke-persist.ts"
+    "smoke": "node --env-file=../../.env --import tsx src/__smoke.ts",
+    "smoke:persist": "node --env-file=../../.env --import tsx src/__smoke-persist.ts"
   },
   "dependencies": {
     "@sgent/core": "workspace:*",

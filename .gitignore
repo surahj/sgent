@@ -5,3 +5,12 @@ dist/
 .env.*
 !.env.example
 node_modules
+logs/
+.dev.pids
+
+# SQLite WAL files and runtime data
+packages/server/data/*.db-shm
+packages/server/data/*.db-wal
+packages/server/data/auth.key
+packages/server/data/snapshots/
+

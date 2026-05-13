@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import type { RpcResponse } from '@sgent/sandbox-rpc'
+import type { PtyControl, PtyEvent, RpcResponse } from '@sgent/sandbox-rpc'
 import { WebSocket } from 'ws'
 import type { SandboxRpcClient, ToolResult } from '../types.js'
+
+export type { PtyControl, PtyEvent }
 
 const CONNECT_TIMEOUT_MS = 5_000
 const CALL_TIMEOUT_MS = 30_000
@@ -14,6 +16,7 @@ interface PendingCall {
 export class SandboxRpcClientImpl implements SandboxRpcClient {
   private pending = new Map<string, PendingCall>()
   private closed = false
+  private ptyListeners = new Set<(ev: PtyEvent) => void>()
 
   private constructor(private ws: WebSocket) {
     ws.on('message', (raw: Buffer | string) => this.dispatch(raw.toString()))
@@ -22,17 +25,38 @@ export class SandboxRpcClientImpl implements SandboxRpcClient {
   }
 
   private dispatch(raw: string): void {
-    let resp: RpcResponse
+    let parsed: unknown
     try {
-      resp = JSON.parse(raw) as RpcResponse
+      parsed = JSON.parse(raw)
     } catch {
       return
     }
+    // PTY events have `kind: 'pty:*'` — route to PTY listeners
+    const o = parsed as Record<string, unknown>
+    if (typeof o['kind'] === 'string' && (o['kind'] as string).startsWith('pty:')) {
+      for (const cb of this.ptyListeners) cb(parsed as PtyEvent)
+      return
+    }
+    // RPC responses have numeric `id`
+    const resp = parsed as RpcResponse
+    if (!resp.id) return
     const p = this.pending.get(resp.id)
     if (!p) return
     clearTimeout(p.timer)
     this.pending.delete(resp.id)
     p.resolve(resp.ok ? { ok: true, value: resp.value } : { ok: false, error: resp.error })
+  }
+
+  /** Send a PTY control message to the sandbox. */
+  ptySend(msg: PtyControl): void {
+    if (this.closed) return
+    try { this.ws.send(JSON.stringify(msg)) } catch { /* closed */ }
+  }
+
+  /** Subscribe to PTY events from the sandbox. Returns an unsubscribe function. */
+  onPtyEvent(cb: (ev: PtyEvent) => void): () => void {
+    this.ptyListeners.add(cb)
+    return () => this.ptyListeners.delete(cb)
   }
 
   private failAllPending(reason: string): void {

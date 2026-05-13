@@ -1,10 +1,14 @@
 import { WebSocketServer } from 'ws'
+import { makeDeleteFileHandler } from './handlers/delete-file.js'
 import { makeListDirHandler } from './handlers/list-dir.js'
+import { makeMoveFileHandler } from './handlers/move-file.js'
+import { makePtyManager } from './handlers/pty.js'
 import { makeReadFileHandler } from './handlers/read-file.js'
 import { makeRunCommandHandler } from './handlers/run-command.js'
 import { makeWriteFileHandler } from './handlers/write-file.js'
 import {
   isRpcRequest,
+  isPtyControl,
   type Handler,
   type RpcResponse,
 } from './protocol.js'
@@ -22,18 +26,27 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
     write_file: makeWriteFileHandler(opts.workspace),
     list_dir: makeListDirHandler(opts.workspace),
     run_command: makeRunCommandHandler(opts.workspace),
+    delete_file: makeDeleteFileHandler(opts.workspace),
+    move_file: makeMoveFileHandler(opts.workspace),
   }
 
   const wss = new WebSocketServer({ host: opts.host ?? '127.0.0.1', port: opts.port })
 
   wss.on('connection', (ws) => {
+    const ptyMgr = makePtyManager(opts.workspace, ws)
+
     ws.on('message', async (raw) => {
       let parsed: unknown
       try {
         parsed = JSON.parse(raw.toString())
       } catch {
-        // Malformed JSON — drop silently. The backend's request never arrived;
-        // it will time out on its side rather than receive a bogus response.
+        // Malformed JSON — drop silently.
+        return
+      }
+
+      // PTY channel: messages with `kind: 'pty:*'`
+      if (isPtyControl(parsed)) {
+        ptyMgr.handle(parsed)
         return
       }
 
@@ -66,6 +79,10 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
       } catch {
         // Connection closed mid-handle. Nothing to do.
       }
+    })
+
+    ws.on('close', () => {
+      ptyMgr.cleanup()
     })
   })
 

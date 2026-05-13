@@ -1,12 +1,14 @@
 import type { IncomingMessage } from 'node:http'
 import type { Server } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
+import type { SandboxOrchestrator } from '@sgent/core'
 import type { AuthDeps } from '../auth.js'
 import { isAuthorizedForWs } from '../auth.js'
 import type { SessionManager } from '../sessions/manager.js'
 import { parseClientCommand } from './protocol.js'
 import type { ControlEvent } from './protocol.js'
 import type { SessionFanout } from './fanout.js'
+import { PtyRelay } from './pty-relay.js'
 
 const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 60_000
@@ -14,6 +16,7 @@ const HEARTBEAT_TIMEOUT_MS = 60_000
 export interface WsServerOptions {
   fanout: SessionFanout
   manager: SessionManager
+  orchestrator: SandboxOrchestrator
   auth: AuthDeps
   serverStartedAt: number
 }
@@ -30,6 +33,7 @@ interface SocketState {
  */
 export function attachWsServer(server: Server, opts: WsServerOptions): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true })
+  const relay = new PtyRelay(opts.orchestrator, opts.fanout)
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
@@ -52,7 +56,7 @@ export function attachWsServer(server: Server, opts: WsServerOptions): WebSocket
       const sinceParam = url.searchParams.get('since')
       const since = sinceParam !== null && /^\d+$/.test(sinceParam) ? Number(sinceParam) : undefined
       wss.emit('connection', ws, req)
-      handleConnection(ws, sessionId, since, opts)
+      handleConnection(ws, sessionId, since, opts, relay)
     })
   })
 
@@ -73,6 +77,7 @@ function handleConnection(
   sessionId: string,
   since: number | undefined,
   opts: WsServerOptions,
+  relay: PtyRelay,
 ): void {
   const state: SocketState = { sessionId, alive: true, lastPingAt: Date.now() }
 
@@ -155,9 +160,17 @@ function handleConnection(
           ...(cmd.pattern !== undefined ? { pattern: cmd.pattern } : {}),
         })
         return
+      case 'pty:open':
+        relay.openPty(sessionId, cmd.ptyId, cmd.cols, cmd.rows, cmd.cwd)
+        return
       case 'pty:input':
+        relay.input(sessionId, cmd.ptyId, cmd.data)
+        return
       case 'pty:resize':
-        // Phase 19 wires these.
+        relay.resize(sessionId, cmd.ptyId, cmd.cols, cmd.rows)
+        return
+      case 'pty:close':
+        relay.closePty(sessionId, cmd.ptyId)
         return
     }
   })

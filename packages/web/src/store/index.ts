@@ -1,6 +1,14 @@
+import { randomUUID } from '../lib/uuid.js'
 import { create } from 'zustand'
-import type { SessionDto, AgentEvent, PermissionPromptDto, PermissionDecision } from '../lib/types.js'
+import type { SessionDto, AgentEvent, PermissionPromptDto, PermissionDecision, UserMessageEvent, DirEntry, OpenFile, PtyTab } from '../lib/types.js'
 import { wsClient, agentEventFromWire, promptFromWire } from '../lib/ws.js'
+import { writeToPty, disposePty } from '../terminal/ptyRegistry.js'
+
+// Track WS listener cleanup functions to avoid leaks across selectSession calls
+let wsCleanups: (() => void)[] = []
+// Monotonic token — incremented on every selectSession start; each call abandons
+// if a newer call has already incremented it, preventing duplicate listeners.
+let selectToken = 0
 
 // ── Toast (hand-rolled ~30 lines) ────────────────────────────────────────────
 
@@ -30,7 +38,7 @@ interface AuthSlice {
 interface SessionSlice {
   current: SessionDto | null
   sessions: SessionDto[]
-  events: AgentEvent[]
+  events: (AgentEvent | UserMessageEvent)[]
   pendingPrompt: PermissionPromptDto | null
   status: 'idle' | 'streaming' | 'error'
   refreshList: () => Promise<void>
@@ -41,9 +49,38 @@ interface SessionSlice {
   decidePermission: (decision: PermissionDecision, pattern?: string) => void
 }
 
+// ── PTY ───────────────────────────────────────────────────────────────────────
+
+interface PtySlice {
+  terminals: PtyTab[]
+  activePtyId: string | null
+  openTerminal: (cwd?: string) => void
+  closeTerminal: (ptyId: string) => void
+  setActivePty: (ptyId: string) => void
+  removePty: (ptyId: string) => void
+}
+
+// ── Files ─────────────────────────────────────────────────────────────────────
+
+interface FilesSlice {
+  tree: Record<string, DirEntry[]>   // dir path → children (presence = expanded)
+  openFiles: OpenFile[]
+  activeFile: string | null
+  loadDir: (path: string) => Promise<void>
+  collapseDir: (path: string) => void
+  openFile: (path: string) => Promise<void>
+  closeFile: (path: string) => void
+  setActiveFile: (path: string) => void
+  updateContent: (path: string, content: string) => void
+  saveFile: (path: string, content: string) => Promise<void>
+  onFileChanged: (path: string) => void
+  renameFile: (from: string, to: string) => Promise<void>
+  removeFile: (path: string) => Promise<void>
+}
+
 // ── Combined store ────────────────────────────────────────────────────────────
 
-type Store = ToastSlice & AuthSlice & SessionSlice
+type Store = ToastSlice & AuthSlice & SessionSlice & PtySlice & FilesSlice
 
 let toastSeq = 0
 
@@ -103,7 +140,7 @@ export const useStore = create<Store>((set, get) => ({
   // ── Sessions ──
   current: null,
   sessions: [],
-  events: [],
+  events: [] as (AgentEvent | UserMessageEvent)[],
   pendingPrompt: null,
   status: 'idle',
 
@@ -120,26 +157,78 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   async selectSession(id) {
+    if (get().current?.id === id) return
+
+    // Grab a token before the first await. If a concurrent call increments
+    // selectToken, we detect staleness after each await and bail out.
+    const myToken = ++selectToken
+    wsCleanups.forEach(fn => fn())
+    wsCleanups = []
+
     const res = await fetch(`/api/sessions/${id}`)
+    if (myToken !== selectToken) return   // superseded by a newer selectSession call
     if (!res.ok) { get().addToast('Session not found', 'error'); return }
     const s = await res.json() as SessionDto
-    set({ current: s, events: [], pendingPrompt: null, status: 'idle' })
+    if (myToken !== selectToken) return   // check again after second await
+    set({ current: s, events: [], pendingPrompt: null, status: 'idle', tree: {}, openFiles: [], activeFile: null, terminals: [], activePtyId: null })
 
     wsClient.disconnect()
     wsClient.connect(id)
 
-    wsClient.on('agent', (ev) => {
+    wsCleanups.push(wsClient.on('agent', (ev) => {
       const event = agentEventFromWire(ev)
       set((st) => ({ events: [...st.events, event] }))
-      if (event.type === 'turn:end') set({ status: 'idle' })
-      if (event.type === 'error') set({ status: 'error' })
-    })
-    wsClient.on('permission:prompt', (ev) => {
+      if (event.type === 'terminal') set({ status: 'idle' })
+    }))
+    wsCleanups.push(wsClient.on('permission:prompt', (ev) => {
       set({ pendingPrompt: promptFromWire(ev) })
-    })
-    wsClient.on('error', (ev) => {
+    }))
+    wsCleanups.push(wsClient.on('error', (ev) => {
       if (!ev.recoverable) get().addToast(ev.message, 'error')
-    })
+    }))
+    wsCleanups.push(wsClient.on('file:changed', (ev) => {
+      get().onFileChanged(ev.path)
+      // Collect every ancestor path between the changed file and /workspace
+      const ancestors: string[] = []
+      let p = ev.path
+      while (p.lastIndexOf('/') > 0) {
+        p = p.substring(0, p.lastIndexOf('/'))
+        ancestors.push(p)
+      }
+      if (!ancestors.includes('/workspace')) ancestors.push('/workspace')
+      // Only reload dirs that are already loaded — if /workspace isn't loaded yet,
+      // skip it (the FileTree useEffect will load it when current is set)
+      const toReload = ancestors.filter((dir) => dir in get().tree)
+      set((st) => {
+        const next = { ...st.tree }
+        for (const dir of toReload) { delete next[dir] }
+        return { tree: next }
+      })
+      for (const dir of toReload) void get().loadDir(dir)
+    }))
+    wsCleanups.push(wsClient.on('pty:output', (ev) => {
+      writeToPty(ev.ptyId, ev.data)
+    }))
+    wsCleanups.push(wsClient.on('pty:exit', (ev) => {
+      disposePty(ev.ptyId)
+      set((st) => ({
+        terminals: st.terminals.map((t) =>
+          t.ptyId === ev.ptyId ? { ...t, exited: true } : t,
+        ),
+        activePtyId: st.activePtyId,
+      }))
+    }))
+    wsCleanups.push(wsClient.on('pty:error', (ev) => {
+      disposePty(ev.ptyId)
+      get().addToast(ev.message, 'error')
+      set((st) => {
+        const terminals = st.terminals.filter((t) => t.ptyId !== ev.ptyId)
+        const activePtyId = st.activePtyId === ev.ptyId
+          ? (terminals[terminals.length - 1]?.ptyId ?? null)
+          : st.activePtyId
+        return { terminals, activePtyId }
+      })
+    }))
   },
 
   async newSession(title) {
@@ -156,7 +245,10 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   async sendMessage(content) {
-    set({ status: 'streaming' })
+    set((st) => ({
+      status: 'streaming',
+      events: [...st.events, { type: 'user:message', text: content } satisfies UserMessageEvent],
+    }))
     wsClient.send({ type: 'user:message', content })
   },
 
@@ -175,5 +267,194 @@ export const useStore = create<Store>((set, get) => ({
       ...(pattern !== undefined ? { pattern } : {}),
     })
     set({ pendingPrompt: null })
+  },
+
+  // ── PTY ──
+  terminals: [],
+  activePtyId: null,
+
+  openTerminal(cwd) {
+    const ptyId = randomUUID()
+    const tab: PtyTab = { ptyId, title: `Terminal ${get().terminals.length + 1}`, exited: false }
+    set((st) => ({ terminals: [...st.terminals, tab], activePtyId: ptyId }))
+    // Send pty:open — cols/rows will be resized by the component via pty:resize
+    wsClient.send({ type: 'pty:open', ptyId, cols: 80, rows: 24, ...(cwd !== undefined ? { cwd } : {}) })
+  },
+
+  closeTerminal(ptyId) {
+    wsClient.send({ type: 'pty:close', ptyId })
+    disposePty(ptyId)
+    set((st) => {
+      const terminals = st.terminals.filter((t) => t.ptyId !== ptyId)
+      const activePtyId = st.activePtyId === ptyId
+        ? (terminals[terminals.length - 1]?.ptyId ?? null)
+        : st.activePtyId
+      return { terminals, activePtyId }
+    })
+  },
+
+  setActivePty(ptyId) {
+    set({ activePtyId: ptyId })
+  },
+
+  removePty(ptyId) {
+    set((st) => {
+      const terminals = st.terminals.filter((t) => t.ptyId !== ptyId)
+      const activePtyId = st.activePtyId === ptyId
+        ? (terminals[terminals.length - 1]?.ptyId ?? null)
+        : st.activePtyId
+      return { terminals, activePtyId }
+    })
+  },
+
+  // ── Files ──
+  tree: {},
+  openFiles: [],
+  activeFile: null,
+
+  async loadDir(path) {
+    const { current } = get()
+    if (!current) return
+    try {
+      const res = await fetch(`/api/sessions/${current.id}/files?path=${encodeURIComponent(path)}`)
+      if (!res.ok) {
+        // Don't stay stuck at "Loading…" — show empty so the user can retry
+        set((st) => ({ tree: { ...st.tree, [path]: [] } }))
+        return
+      }
+      const entries = await res.json() as DirEntry[]
+      set((st) => ({ tree: { ...st.tree, [path]: entries } }))
+    } catch {
+      set((st) => ({ tree: { ...st.tree, [path]: [] } }))
+    }
+  },
+
+  collapseDir(path) {
+    set((st) => {
+      const next = { ...st.tree }
+      for (const key of Object.keys(next)) {
+        if (key === path || key.startsWith(path + '/')) delete next[key]
+      }
+      return { tree: next }
+    })
+  },
+
+  async openFile(path) {
+    const { current, openFiles } = get()
+    if (!current) return
+    const existing = openFiles.find((f) => f.path === path)
+    if (existing) { set({ activeFile: path }); return }
+    try {
+      const res = await fetch(`/api/sessions/${current.id}/files/content?path=${encodeURIComponent(path)}`)
+      if (!res.ok) {
+        get().addToast(`Failed to open ${path}`, 'error')
+        return
+      }
+      const body = await res.json() as { content: string; sha: string; mtime: number }
+      const file: OpenFile = { path, content: body.content, sha: body.sha, dirty: false, externallyModified: false }
+      set((st) => ({ openFiles: [...st.openFiles, file], activeFile: path }))
+    } catch { get().addToast(`Error reading ${path}`, 'error') }
+  },
+
+  closeFile(path) {
+    set((st) => {
+      const openFiles = st.openFiles.filter((f) => f.path !== path)
+      const activeFile = st.activeFile === path
+        ? (openFiles[openFiles.length - 1]?.path ?? null)
+        : st.activeFile
+      return { openFiles, activeFile }
+    })
+  },
+
+  setActiveFile(path) {
+    set({ activeFile: path })
+  },
+
+  updateContent(path, content) {
+    set((st) => ({
+      openFiles: st.openFiles.map((f) =>
+        f.path === path ? { ...f, content, dirty: true } : f,
+      ),
+    }))
+  },
+
+  async saveFile(path, content) {
+    const { current, openFiles } = get()
+    if (!current) return
+    const file = openFiles.find((f) => f.path === path)
+    try {
+      const res = await fetch(`/api/sessions/${current.id}/files/content`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, content, baseSha: file?.sha }),
+      })
+      if (res.status === 409) {
+        const body = await res.json() as { content: string; sha: string }
+        get().addToast(`Conflict: ${path} was modified externally. Reload to see latest.`, 'error')
+        set((st) => ({
+          openFiles: st.openFiles.map((f) =>
+            f.path === path ? { ...f, externallyModified: true } : f,
+          ),
+        }))
+        void body
+        return
+      }
+      if (!res.ok) { get().addToast(`Save failed: ${path}`, 'error'); return }
+      const body = await res.json() as { sha: string }
+      set((st) => ({
+        openFiles: st.openFiles.map((f) =>
+          f.path === path ? { ...f, content, sha: body.sha, dirty: false, externallyModified: false } : f,
+        ),
+      }))
+    } catch { get().addToast(`Error saving ${path}`, 'error') }
+  },
+
+  onFileChanged(path) {
+    set((st) => ({
+      openFiles: st.openFiles.map((f) =>
+        f.path === path && !f.dirty
+          ? { ...f, externallyModified: true }
+          : f,
+      ),
+    }))
+  },
+
+  async renameFile(from, to) {
+    const { current } = get()
+    if (!current) return
+    try {
+      const res = await fetch(`/api/sessions/${current.id}/files/move`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from, to }),
+      })
+      if (!res.ok) { get().addToast('Rename failed', 'error'); return }
+      // Update open file if it was renamed
+      set((st) => ({
+        openFiles: st.openFiles.map((f) => f.path === from ? { ...f, path: to } : f),
+        activeFile: st.activeFile === from ? to : st.activeFile,
+        tree: {},  // invalidate whole tree
+      }))
+    } catch { get().addToast('Error renaming file', 'error') }
+  },
+
+  async removeFile(path) {
+    const { current } = get()
+    if (!current) return
+    try {
+      const res = await fetch(`/api/sessions/${current.id}/files`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+      })
+      if (!res.ok) { get().addToast('Delete failed', 'error'); return }
+      set((st) => ({
+        openFiles: st.openFiles.filter((f) => f.path !== path),
+        activeFile: st.activeFile === path
+          ? (st.openFiles.find((f) => f.path !== path)?.path ?? null)
+          : st.activeFile,
+        tree: {},  // invalidate tree
+      }))
+    } catch { get().addToast('Error deleting file', 'error') }
   },
 }))

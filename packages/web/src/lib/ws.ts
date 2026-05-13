@@ -9,8 +9,10 @@ const wireEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('agent'), event: z.record(z.unknown()), eventId: z.number() }),
   z.object({ type: z.literal('permission:prompt'), promptId: z.string(), tool: z.string(), input: z.unknown(), reason: z.string(), serverStartedAt: z.number(), eventId: z.number() }),
   z.object({ type: z.literal('file:changed'), path: z.string(), mtime: z.number(), eventId: z.number() }),
+  z.object({ type: z.literal('pty:opened'), ptyId: z.string(), pid: z.number(), eventId: z.number() }),
   z.object({ type: z.literal('pty:output'), ptyId: z.string(), data: z.string(), eventId: z.number() }),
   z.object({ type: z.literal('pty:exit'), ptyId: z.string(), exitCode: z.number().nullable(), eventId: z.number() }),
+  z.object({ type: z.literal('pty:error'), ptyId: z.string(), message: z.string(), eventId: z.number() }),
   z.object({ type: z.literal('error'), message: z.string(), recoverable: z.boolean(), eventId: z.number() }),
 ])
 
@@ -22,8 +24,10 @@ export type ClientCommand =
   | { type: 'user:message'; content: string }
   | { type: 'agent:abort' }
   | { type: 'permission:decision'; promptId: string; decision: string; pattern?: string }
+  | { type: 'pty:open'; ptyId: string; cols: number; rows: number; cwd?: string }
   | { type: 'pty:input'; ptyId: string; data: string }
   | { type: 'pty:resize'; ptyId: string; cols: number; rows: number }
+  | { type: 'pty:close'; ptyId: string }
   | { type: 'ping' }
 
 // ── Event listener map ────────────────────────────────────────────────────────
@@ -162,6 +166,7 @@ export function createWsClient(opts: { url: string }): WsClient {
 
     disconnect() {
       stopped = true
+      queue.length = 0
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
       stopHeartbeat()
       ws?.close()

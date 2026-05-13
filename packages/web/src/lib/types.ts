@@ -17,13 +17,41 @@ export interface PermissionPromptDto {
 
 export type PermissionDecision = 'once' | 'session' | 'always' | 'deny'
 
-// Mirror of AgentEvent from @sgent/core — inlined to avoid cross-package dep
+// Mirror of AgentEvent from @sgent/core — must stay in sync with packages/core/src/types.ts
 export type AgentEvent =
-  | { type: 'text'; delta: string }
-  | { type: 'tool:start'; toolCallId: string; toolName: string; input: unknown }
-  | { type: 'tool:result'; toolCallId: string; result: unknown }
-  | { type: 'turn:end'; reason: string }
-  | { type: 'error'; message: string }
+  | { type: 'text_delta'; delta: string }
+  | { type: 'tool_call_start'; id: string; name: string }
+  | { type: 'tool_call_result'; id: string; name: string; result: { ok: boolean; value?: unknown; error?: string; truncated?: boolean } }
+  | { type: 'turn_start'; turn: number }
+  | { type: 'turn_end'; turn: number; usage: { input: number; output: number; cacheRead: number; cacheWrite: number } }
+  | { type: 'terminal'; reason: { type: string; [key: string]: unknown } }
   | { type: 'permission:requested'; promptId: string; tool: string; input: unknown; reason: string }
-  | { type: 'permission:resolved'; promptId: string; decision: string }
+  | { type: 'permission:resolved'; promptId: string; decision: 'allow' | 'deny'; via: string }
+  | { type: 'permission:timeout'; promptId: string }
   | { type: string; [key: string]: unknown }
+
+// Synthetic event injected client-side when user sends a message
+export type UserMessageEvent = { type: 'user:message'; text: string }
+
+// ── File tree ─────────────────────────────────────────────────────────────────
+
+export interface DirEntry {
+  name: string
+  kind: 'file' | 'dir'
+}
+
+export interface OpenFile {
+  path: string
+  content: string
+  sha: string
+  dirty: boolean
+  externallyModified: boolean
+}
+
+// ── PTY terminals ─────────────────────────────────────────────────────────────
+
+export interface PtyTab {
+  ptyId: string
+  title: string
+  exited: boolean
+}

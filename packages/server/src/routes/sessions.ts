@@ -1,10 +1,18 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
+import type { SandboxOrchestrator } from '@sgent/core'
 import type { SessionManager } from '../sessions/manager.js'
+import type { SessionFanout } from '../ws/fanout.js'
+import { addFileRoutes } from './files.js'
 
 const permissionModeSchema = z.enum(['default', 'acceptEdits', 'plan', 'bypassPermissions'])
 
-export function sessionsRoutes(mgr: SessionManager): Hono {
+export interface SessionsRouteDeps {
+  orchestrator: SandboxOrchestrator
+  fanout: SessionFanout
+}
+
+export function sessionsRoutes(mgr: SessionManager, deps?: SessionsRouteDeps): Hono {
   const r = new Hono()
 
   r.get('/', async (c) => {
@@ -73,6 +81,10 @@ export function sessionsRoutes(mgr: SessionManager): Hono {
     if (!ok) return c.json({ error: 'not found' }, 404)
     return c.json({ ok: true })
   })
+
+  if (deps) {
+    addFileRoutes(r, deps.orchestrator, mgr, deps.fanout)
+  }
 
   return r
 }

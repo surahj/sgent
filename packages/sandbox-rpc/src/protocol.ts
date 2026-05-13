@@ -33,3 +33,25 @@ export function isRpcRequest(x: unknown): x is RpcRequest {
   const o = x as Record<string, unknown>
   return typeof o['id'] === 'string' && typeof o['tool'] === 'string' && 'input' in o
 }
+
+// ── PTY channel ───────────────────────────────────────────────────────────────
+// Multiplexed on the same WS alongside RPC. Framing: PTY messages have `kind`
+// starting with "pty:" instead of `tool`+`id`.
+
+export type PtyControl =
+  | { kind: 'pty:open';   ptyId: string; shell?: string; cols: number; rows: number; cwd?: string }
+  | { kind: 'pty:input';  ptyId: string; data: string }
+  | { kind: 'pty:resize'; ptyId: string; cols: number; rows: number }
+  | { kind: 'pty:close';  ptyId: string }
+
+export type PtyEvent =
+  | { kind: 'pty:opened'; ptyId: string; pid: number }
+  | { kind: 'pty:output'; ptyId: string; data: string }
+  | { kind: 'pty:exit';   ptyId: string; exitCode: number | null; signal: number | null }
+  | { kind: 'pty:error';  ptyId: string; message: string }
+
+export function isPtyControl(x: unknown): x is PtyControl {
+  if (typeof x !== 'object' || x === null) return false
+  const o = x as Record<string, unknown>
+  return typeof o['kind'] === 'string' && (o['kind'] as string).startsWith('pty:')
+}

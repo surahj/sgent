@@ -70,6 +70,8 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   const app = createApp({
     auth: { mode: auth, isSecure },
     manager,
+    orchestrator,
+    fanout,
     serverStartedAt,
   })
 
@@ -79,6 +81,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   attachWsServer(httpServer, {
     fanout,
     manager,
+    orchestrator,
     auth: { mode: auth, isSecure },
     serverStartedAt,
   })

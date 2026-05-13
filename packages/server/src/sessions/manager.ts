@@ -471,7 +471,17 @@ export class SessionManager {
       })
       let result: IteratorResult<AgentEvent, unknown>
       while (!(result = await gen.next()).done) {
-        fanout.publish(id, { type: 'agent', event: result.value })
+        const ev = result.value
+        fanout.publish(id, { type: 'agent', event: ev })
+        if (ev.type === 'tool_call_result') {
+          const toolEv = ev as Extract<AgentEvent, { type: 'tool_call_result' }>
+          if (toolEv.result.ok && (toolEv.name === 'write_file' || toolEv.name === 'edit_file')) {
+            try {
+              const val = JSON.parse(toolEv.result.value as string) as { path?: string }
+              if (val?.path) fanout.publish(id, { type: 'file:changed', path: val.path, mtime: Date.now() })
+            } catch { /* non-JSON result, ignore */ }
+          }
+        }
       }
       ms.lastTurnAt = Date.now()
       ms.status = 'idle'

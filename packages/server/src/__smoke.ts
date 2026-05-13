@@ -118,9 +118,9 @@ async function boot(opts: { provider: LLMProvider; password?: string; dataDir: s
     registry: createFakeFsRegistry(),
     ctxFactory: fakeCtxFactory,
   })
-  const app = createApp({ auth: { mode: auth, isSecure }, manager, serverStartedAt: Date.now() })
+  const app = createApp({ auth: { mode: auth, isSecure }, manager, orchestrator, fanout, serverStartedAt: Date.now() })
   const httpServer = createServer(getRequestListener(app.fetch))
-  attachWsServer(httpServer, { fanout, manager, auth: { mode: auth, isSecure }, serverStartedAt: Date.now() })
+  attachWsServer(httpServer, { fanout, manager, orchestrator, auth: { mode: auth, isSecure }, serverStartedAt: Date.now() })
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()))
   const addr = httpServer.address()
   if (!addr || typeof addr === 'string') throw new Error('server did not bind')

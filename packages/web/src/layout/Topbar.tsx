@@ -1,20 +1,38 @@
+import { useState } from 'react'
 import { useStore } from '../store/index.js'
 import { useNavigate } from 'react-router-dom'
 
+const MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions'] as const
 const MODE_LABELS: Record<string, string> = {
-  default: 'Default',
-  acceptEdits: 'Accept Edits',
-  plan: 'Plan',
-  bypassPermissions: 'Bypass (dev)',
+  default:            'Default',
+  acceptEdits:        'Accept Edits',
+  plan:               'Plan (read-only)',
+  bypassPermissions:  'Bypass (dev)',
 }
 
 export function Topbar() {
   const { current, sessions, newSession, logout } = useStore()
   const navigate = useNavigate()
+  const [savingMode, setSavingMode] = useState(false)
 
   async function handleNew() {
     const id = await newSession()
     if (id) navigate(`/sessions/${id}`)
+  }
+
+  async function handleModeChange(e: React.ChangeEvent<HTMLSelectElement>) {
+    if (!current) return
+    const mode = e.target.value
+    setSavingMode(true)
+    try {
+      await fetch(`/api/sessions/${current.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ permissionMode: mode }),
+      })
+    } finally {
+      setSavingMode(false)
+    }
   }
 
   return (
@@ -40,11 +58,18 @@ export function Topbar() {
         + New
       </button>
 
-      {/* Mode indicator */}
+      {/* Mode dropdown */}
       {current && (
-        <span className="text-xs text-neutral-500">
-          {MODE_LABELS[current.permissionMode] ?? current.permissionMode}
-        </span>
+        <select
+          value={current.permissionMode}
+          disabled={savingMode}
+          onChange={handleModeChange}
+          className="text-xs bg-neutral-800 text-neutral-300 border border-neutral-700 rounded px-2 py-0.5 focus:outline-none focus:border-blue-500 disabled:opacity-50"
+        >
+          {MODES.map(m => (
+            <option key={m} value={m}>{MODE_LABELS[m]}</option>
+          ))}
+        </select>
       )}
 
       <div className="flex-1" />

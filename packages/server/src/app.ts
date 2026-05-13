@@ -1,12 +1,16 @@
 import { Hono } from 'hono'
+import type { SandboxOrchestrator } from '@sgent/core'
 import type { AuthDeps } from './auth.js'
 import { authMiddleware, loginHandler, logoutHandler, meHandler } from './auth.js'
 import { sessionsRoutes } from './routes/sessions.js'
 import type { SessionManager } from './sessions/manager.js'
+import type { SessionFanout } from './ws/fanout.js'
 
 export interface AppDeps {
   auth: AuthDeps
   manager: SessionManager
+  orchestrator: SandboxOrchestrator
+  fanout: SessionFanout
   serverStartedAt: number
 }
 
@@ -30,7 +34,10 @@ export function createApp(deps: AppDeps): Hono {
   app.post('/api/logout', logoutHandler(deps.auth))
   app.get('/api/me', meHandler(deps.auth))
 
-  app.route('/api/sessions', sessionsRoutes(deps.manager))
+  app.route('/api/sessions', sessionsRoutes(deps.manager, {
+    orchestrator: deps.orchestrator,
+    fanout: deps.fanout,
+  }))
 
   return app
 }

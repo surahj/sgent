@@ -276,6 +276,12 @@ export class SandboxOrchestrator {
     return this.sessions.get(sessionId)?.hostPort
   }
 
+  getRpcClient(sessionId: string): SandboxRpcClientImpl | null {
+    const s = this.sessions.get(sessionId)
+    const client = s?.ctx.rpcClient
+    return client instanceof SandboxRpcClientImpl ? client : null
+  }
+
   activeSessions(): string[] {
     return [...this.sessions.keys()]
   }

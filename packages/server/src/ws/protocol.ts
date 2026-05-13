@@ -12,8 +12,10 @@ export type ServerEvent =
   | { type: 'agent'; event: AgentEvent }
   | { type: 'permission:prompt'; promptId: string; tool: string; input: unknown; reason: string; serverStartedAt: number }
   | { type: 'file:changed'; path: string; mtime: number }
+  | { type: 'pty:opened'; ptyId: string; pid: number }
   | { type: 'pty:output'; ptyId: string; data: string }
   | { type: 'pty:exit'; ptyId: string; exitCode: number | null }
+  | { type: 'pty:error'; ptyId: string; message: string }
   | { type: 'error'; message: string; recoverable: boolean }
 
 // Per-connection control messages — sent directly on the socket, not via fanout.
@@ -36,6 +38,13 @@ export const clientCommandSchema = z.discriminatedUnion('type', [
     decision: z.enum(['once', 'session', 'always', 'deny']),
     pattern: z.string().optional(),
   }),
+  z.object({
+    type: z.literal('pty:open'),
+    ptyId: z.string().min(1).max(64),
+    cols: z.number().int().positive().max(1000),
+    rows: z.number().int().positive().max(1000),
+    cwd: z.string().optional(),
+  }),
   z.object({ type: z.literal('pty:input'), ptyId: z.string().min(1), data: z.string() }),
   z.object({
     type: z.literal('pty:resize'),
@@ -43,6 +52,7 @@ export const clientCommandSchema = z.discriminatedUnion('type', [
     cols: z.number().int().positive().max(1000),
     rows: z.number().int().positive().max(1000),
   }),
+  z.object({ type: z.literal('pty:close'), ptyId: z.string().min(1) }),
   z.object({ type: z.literal('ping') }),
 ])
 
