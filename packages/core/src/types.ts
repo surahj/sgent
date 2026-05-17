@@ -6,8 +6,6 @@ import type { PermissionMode } from './permissions/modes.js'
 export type { PermissionMode }
 
 // ─── Terminal Reasons ────────────────────────────────────────────────────────
-// The typed return value of the agent loop generator. Every possible reason
-// the loop can stop is represented here so callers handle all cases.
 
 export type TerminalReason =
   | { type: 'completed' }
@@ -16,10 +14,9 @@ export type TerminalReason =
   | { type: 'token_budget_exhausted'; totalTokens: number }
   | { type: 'unrecoverable_error'; error: Error }
   | { type: 'permission_denied'; tool: string; input: unknown }
+  | { type: 'compression_circuit_open' }
 
 // ─── Model Events ─────────────────────────────────────────────────────────────
-// Raw streaming events from the LLM provider adapter. The agent loop reacts
-// to these without knowing which provider produced them.
 
 export interface TokenUsage {
   inputTokens: number
@@ -37,8 +34,6 @@ export type ModelEvent =
   | { type: 'error'; error: Error }
 
 // ─── Agent Events ─────────────────────────────────────────────────────────────
-// Higher-level events yielded by the agent loop to callers (CLI, WS handler).
-// Includes tool lifecycle and turn boundaries.
 
 export type AgentEvent =
   | { type: 'text_delta'; delta: string }
@@ -50,6 +45,9 @@ export type AgentEvent =
   | { type: 'permission:requested'; promptId: string; tool: string; input: unknown; reason: string }
   | { type: 'permission:resolved'; promptId: string; decision: 'allow' | 'deny'; via: 'hook' | 'rule' | 'tool' | 'mode' | 'prompt' | 'timeout'; ruleId?: string }
   | { type: 'permission:timeout'; promptId: string }
+  | { type: 'preview:available'; sessionId: string; port: number; url: string }
+  | { type: 'deploy:done'; url: string; projectName: string }
+  | { type: 'context:compressed'; messagesCompressed: number }
 
 // ─── Tool System ──────────────────────────────────────────────────────────────
 
@@ -57,45 +55,92 @@ export interface ToolResult<T> {
   ok: boolean
   value?: T
   error?: string
-  // true if the result was cut due to size budget
   truncated?: boolean
 }
 
-// Minimal RPC client interface — fully implemented in Phase 08.
+// Minimal PTY event types duplicated from @sgent/sandbox-rpc to avoid
+// circular dep between the interface definition and the implementation package.
+export type SandboxPtyEvent =
+  | { kind: 'pty:opened'; ptyId: string; pid: number }
+  | { kind: 'pty:output'; ptyId: string; data: string }
+  | { kind: 'pty:exit'; ptyId: string; exitCode: number | null; signal: number | null }
+  | { kind: 'pty:error'; ptyId: string; message: string }
+
 export interface SandboxRpcClient {
   call<T>(tool: string, input: unknown): Promise<ToolResult<T>>
+  onPtyEvent(cb: (ev: SandboxPtyEvent) => void): () => void
   close(): void
 }
 
-// Injected into every tool call. v0.1 carries the fake FS; v0.2 carries the
-// RPC client for the real container.
+// ─── Process Manager ──────────────────────────────────────────────────────────
+
+export interface ManagedProcess {
+  name: string
+  pid: number
+  port?: number
+  status: 'starting' | 'running' | 'stopped' | 'crashed'
+  startedAt: Date
+  ptyId?: string
+  crashCount: number
+}
+
+export interface ProcessManager {
+  register(name: string, pid: number, opts?: { port?: number; ptyId?: string }): void
+  get(name: string): ManagedProcess | undefined
+  all(): ManagedProcess[]
+  updateStatus(name: string, status: ManagedProcess['status']): void
+  updatePort(name: string, port: number): void
+  reconcile(): string[]  // marks all running/starting → crashed; returns affected names
+}
+
+// ─── Deploy Plugin ────────────────────────────────────────────────────────────
+
+export interface DeployOptions {
+  projectPath: string
+  projectName: string
+  envVars?: Record<string, string>
+}
+
+export interface DeployResult {
+  ok: boolean
+  url?: string
+  error?: string
+}
+
+export interface DeployPlugin {
+  name: string
+  deploy(opts: DeployOptions, ctx: SandboxContext): Promise<DeployResult>
+}
+
+// ─── Sandbox Context ──────────────────────────────────────────────────────────
+
 export interface SandboxContext {
   type: 'fake-fs' | 'sandbox-rpc'
   fakeFs?: Map<string, string>
   rpcClient?: SandboxRpcClient
   abortSignal: AbortSignal
-  // Per-session staleness tracking — populated by read_file, checked by edit_file.
   readFileStateCache?: LRUCache<string, FileState>
+  processManager?: ProcessManager
+  sessionId?: string
+  // Allows tools to emit AgentEvents mid-execution (e.g. preview:available).
+  // Populated by the server's session manager; absent in tests that don't need it.
+  emitEvent?: (event: AgentEvent) => void
 }
 
 export interface Tool<TInput = unknown, TOutput = unknown> {
   name: string
   description: string
-  // Zod schema; converted via zodToJsonSchema() for the Anthropic tools API
   inputSchema: ZodType<TInput>
   call(input: TInput, ctx: SandboxContext): Promise<ToolResult<TOutput>>
   isConcurrencySafe(input: TInput): boolean
   isReadOnly(input: TInput): boolean
-  // 'passthrough' defers to the mode-based default
   checkPermissions(input: TInput, ctx: SandboxContext): 'allow' | 'deny' | 'ask' | 'passthrough'
 }
 
 // ─── Session ──────────────────────────────────────────────────────────────────
-// In-memory representation of one conversation. v0.3+ persists this to SQLite.
 
 export type MessageRole = 'user' | 'assistant'
 
-// API-shaped content blocks (Anthropic format) so we can pass directly to the SDK.
 export type ContentBlock =
   | { type: 'text'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
@@ -106,6 +151,14 @@ export interface Message {
   content: ContentBlock[]
 }
 
+export interface CircuitBreakerState {
+  compressionFailures: number
+  // tool name → consecutive failure count; resets to 0 on success
+  retryFailures: Record<string, number>
+  // hash(name+input) → count in current turn; cleared at turn start
+  loopHashes: Record<string, number>
+}
+
 export interface Session {
   id: string
   messages: Message[]
@@ -114,6 +167,7 @@ export interface Session {
   totalOutputTokens: number
   totalCacheReadTokens: number
   permissionMode: PermissionMode
+  circuitBreakers: CircuitBreakerState
 }
 
 // ─── Provider Adapter Interface ───────────────────────────────────────────────

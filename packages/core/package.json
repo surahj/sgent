@@ -7,6 +7,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "bun test",
     "smoke": "tsx src/db/__smoke.ts",
     "smoke:permissions": "tsx src/permissions/__smoke.ts",
     "smoke:pool": "tsx src/sandbox/__smoke-pool.ts",

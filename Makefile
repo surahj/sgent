@@ -9,7 +9,7 @@ CYAN  := \033[36m
 YELLOW:= \033[33m
 RESET := \033[0m
 
-.PHONY: help setup build-sandbox dev stop restart logs clean
+.PHONY: help setup build-sandbox dev stop restart logs clean test typecheck
 
 help: ## Show available commands
 	@printf "$(BOLD)Sgent — self-hostable AI coding agent$(RESET)\n\n"
@@ -104,6 +104,9 @@ rebuild-native: ## Rebuild native addons (better-sqlite3) for the active Node ve
 	@printf "$(BOLD)→ Rebuilding native addons...$(RESET)\n"
 	@pnpm rebuild better-sqlite3
 	@printf "  $(GREEN)Done$(RESET)\n"
+
+test: ## Run unit tests across all packages
+	@pnpm -r test
 
 typecheck: ## Run TypeScript type-check across all packages
 	@pnpm -r typecheck

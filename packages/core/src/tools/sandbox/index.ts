@@ -1,6 +1,10 @@
 import { z } from 'zod'
 import type { SandboxContext, Tool, ToolResult } from '../../types.js'
 import { ToolRegistry } from '../registry.js'
+import { abortProcessTool } from '../abort_process.js'
+import { searchTextTool } from '../search_text.js'
+import { startDevServerTool } from '../start_dev_server.js'
+import { webFetchTool } from '../web_fetch.js'
 import { editFileTool } from './edit-file.js'
 import { hashContent } from './read-file-state.js'
 import { runCommandTool } from './run-command.js'
@@ -81,6 +85,10 @@ export { runCommandTool }
 export type { RunCommandResult } from './run-command.js'
 export * from './read-file-state.js'
 export * from './command-classifier.js'
+export { searchTextTool } from '../search_text.js'
+export { startDevServerTool } from '../start_dev_server.js'
+export { webFetchTool } from '../web_fetch.js'
+export { abortProcessTool } from '../abort_process.js'
 
 export function createSandboxRegistry(): ToolRegistry {
   const r = new ToolRegistry()
@@ -89,5 +97,9 @@ export function createSandboxRegistry(): ToolRegistry {
   r.register(sandboxListDirTool)
   r.register(editFileTool)
   r.register(runCommandTool)
+  r.register(searchTextTool)
+  r.register(startDevServerTool)
+  r.register(webFetchTool)
+  r.register(abortProcessTool)
   return r
 }
