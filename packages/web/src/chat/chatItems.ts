@@ -9,6 +9,8 @@ export type ChatItem =
   | { kind: 'turn_end'; id: string; reason: string }
   | { kind: 'system'; id: string; level: 'info' | 'warn' | 'error'; text: string }
   | { kind: 'divider'; id: string }
+  | { kind: 'deploy'; id: string; url: string; projectName: string }
+  | { kind: 'context_compressed'; id: string; messagesCompressed: number }
 
 type AnyEvent = AgentEvent | UserMessageEvent
 
@@ -82,6 +84,18 @@ export function deriveItems(events: AnyEvent[]): ChatItem[] {
             break
           }
         }
+        break
+      }
+
+      case 'deploy:done': {
+        const e = ev as Extract<AgentEvent, { type: 'deploy:done' }>
+        items.push({ kind: 'deploy', id: nextId(), url: e.url, projectName: e.projectName })
+        break
+      }
+
+      case 'context:compressed': {
+        const e = ev as Extract<AgentEvent, { type: 'context:compressed' }>
+        items.push({ kind: 'context_compressed', id: nextId(), messagesCompressed: e.messagesCompressed })
         break
       }
 

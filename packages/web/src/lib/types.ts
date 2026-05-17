@@ -36,6 +36,9 @@ export type AgentEvent =
   | { type: 'permission:requested'; promptId: string; tool: string; input: unknown; reason: string }
   | { type: 'permission:resolved'; promptId: string; decision: 'allow' | 'deny'; via: string }
   | { type: 'permission:timeout'; promptId: string }
+  | { type: 'preview:available'; sessionId: string; port: number; url: string }
+  | { type: 'deploy:done'; url: string; projectName: string }
+  | { type: 'context:compressed'; messagesCompressed: number }
   | { type: string; [key: string]: unknown }
 
 // Synthetic event injected client-side when user sends a message

@@ -19,6 +19,7 @@
     "better-sqlite3": "^12.9.0",
     "dockerode": "^4.0.0",
     "lru-cache": "^10.4.0",
+    "openai": "^6.38.0",
     "ws": "^8.20.0",
     "zod": "^3.23.0",
     "zod-to-json-schema": "^3.23.0"

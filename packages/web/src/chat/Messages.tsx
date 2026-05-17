@@ -3,6 +3,7 @@ import { useStore } from '../store/index.js'
 import { deriveItems } from './chatItems.js'
 import { UserBubble, AssistantBubble } from './Bubble.js'
 import { ToolUseCard } from './ToolUseCard.js'
+import { DeployCard } from './DeployCard.js'
 
 const TURN_REASON_LABELS: Record<string, string> = {
   completed:              '✓ Done',
@@ -82,6 +83,24 @@ export function Messages() {
                 {TURN_REASON_LABELS[item.reason] ?? item.reason}
               </div>
             )
+          case 'deploy':
+            return <DeployCard key={item.id} url={item.url} projectName={item.projectName} />
+
+          case 'context_compressed':
+            return (
+              <div
+                key={item.id}
+                className="flex items-center gap-2 my-3 select-none"
+                title={`Older messages were summarized to fit the context window. The agent retains a summary of prior work.`}
+              >
+                <div className="flex-1 h-px bg-neutral-700" />
+                <span className="text-neutral-500 text-xs shrink-0">
+                  Context compressed · {item.messagesCompressed} messages summarized
+                </span>
+                <div className="flex-1 h-px bg-neutral-700" />
+              </div>
+            )
+
           case 'divider':
             return (
               <div key={item.id} className="flex items-center gap-2 my-3 select-none">
