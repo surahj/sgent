@@ -187,7 +187,23 @@ export const useStore = create<Store>((set, get) => ({
     wsCleanups.push(wsClient.on('agent', (ev) => {
       const event = agentEventFromWire(ev)
       set((st) => ({ events: [...st.events, event] }))
-      if (event.type === 'terminal') set({ status: 'idle' })
+      if (event.type === 'terminal') {
+        set({ status: 'idle' })
+        const reason = event.reason as { type?: string } | undefined
+        if (reason?.type === 'compression_circuit_open') {
+          get().addToast(
+            'Context compression failed 3 times — start a new session to continue.',
+            'error',
+          )
+        }
+      }
+      if (event.type === 'context:compressed') {
+        const e = event as Extract<AgentEvent, { type: 'context:compressed' }>
+        get().addToast(
+          `Context compressed (${e.messagesCompressed} messages summarized)`,
+          'info',
+        )
+      }
     }))
     wsCleanups.push(wsClient.on('permission:prompt', (ev) => {
       set({ pendingPrompt: promptFromWire(ev) })

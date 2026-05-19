@@ -11,6 +11,21 @@ import { dispatchToolCalls, type PendingToolCall } from '../tools/dispatcher.js'
 import type { ToolRegistry } from '../tools/registry.js'
 import type { ResolverContext } from '../permissions/resolver.js'
 import { SYSTEM_PROMPT } from './system-prompt.js'
+import {
+  compress,
+  DEFAULT_CONTEXT_WINDOW,
+  shouldCompress,
+} from './compressor.js'
+import {
+  isCompressionCircuitOpen,
+  isLoopCircuitOpen,
+  recordCompressionFailure,
+  recordCompressionSuccess,
+  recordToolCall,
+  recordToolFailure,
+  recordToolSuccess,
+  resetLoopHashes,
+} from './circuit.js'
 
 export interface AgentLoopOptions {
   session: Session
@@ -20,6 +35,7 @@ export interface AgentLoopOptions {
   resolverCtx?: ResolverContext
   model?: string
   maxTurns?: number
+  contextWindow?: number
 }
 
 interface InFlightToolCall {
@@ -39,6 +55,7 @@ export async function* agentLoop(
     resolverCtx,
     model = 'claude-sonnet-4-6',
     maxTurns = 50,
+    contextWindow = DEFAULT_CONTEXT_WINDOW,
   } = options
 
   let turn = 0
@@ -49,7 +66,42 @@ export async function* agentLoop(
     }
 
     turn++
+    // Loop CB tracks repetition WITHIN a turn, not across the whole session.
+    resetLoopHashes(session.circuitBreakers)
     yield { type: 'turn_start', turn }
+
+    // Compression gate: if the message history is approaching the context
+    // window, summarise older messages before the next provider call. On
+    // failure we increment the compression CB; if the CB trips we terminate.
+    if (shouldCompress(session.messages, contextWindow)) {
+      try {
+        const result = await compress(session.messages, {
+          provider,
+          model,
+          signal: ctx.abortSignal,
+          contextWindow,
+        })
+        if (result.compressedCount > 0) {
+          session.messages = result.messages
+          recordCompressionSuccess(session.circuitBreakers)
+          yield { type: 'context:compressed', messagesCompressed: result.compressedCount }
+        }
+      } catch (err) {
+        recordCompressionFailure(session.circuitBreakers)
+        if (isCompressionCircuitOpen(session.circuitBreakers)) {
+          const reason: TerminalReason = { type: 'compression_circuit_open' }
+          yield { type: 'terminal', reason }
+          return reason
+        }
+        // Below the CB threshold: surface as an event but try the turn anyway.
+        // The provider will likely 413 / overflow; we let that path drive
+        // recovery so we don't double-attribute errors.
+        yield {
+          type: 'text_delta',
+          delta: `\n[compression failed: ${err instanceof Error ? err.message : String(err)}]\n`,
+        }
+      }
+    }
 
     let textAccum = ''
     const toolCalls: InFlightToolCall[] = []
@@ -154,12 +206,46 @@ export async function* agentLoop(
       input: parseToolInput(c.jsonAccum),
     }))
 
+    // Loop CB: if the agent keeps calling the same (name, input) over and over,
+    // abort the turn before we dispatch yet another copy. We record every call
+    // first so the count is observable even when we short-circuit.
+    let loopOffender: { name: string; input: unknown } | null = null
+    for (const c of pendingCalls) {
+      recordToolCall(session.circuitBreakers, c.name, c.input)
+      if (!loopOffender && isLoopCircuitOpen(session.circuitBreakers, c.name, c.input)) {
+        loopOffender = { name: c.name, input: c.input }
+      }
+    }
+    if (loopOffender) {
+      // Inject a synthetic tool_result so message history stays API-valid,
+      // then terminate the loop.
+      const synthetic: ContentBlock[] = toolCalls.map((c) => ({
+        type: 'tool_result',
+        tool_use_id: c.id,
+        content: `[loop circuit open: tool "${loopOffender!.name}" repeated with identical input this turn]`,
+        is_error: true,
+      }))
+      session.messages.push({ role: 'user', content: synthetic })
+      const reason: TerminalReason = {
+        type: 'aborted',
+        reason: `loop circuit open: ${loopOffender.name} repeated`,
+      }
+      yield { type: 'terminal', reason }
+      return reason
+    }
+
     const resultBlocks = await dispatchToolCalls(pendingCalls, registry, ctx, resolverCtx)
 
     for (const block of resultBlocks) {
       if (block.type !== 'tool_result') continue
       const call = toolCallMap.get(block.tool_use_id)
       if (!call) continue
+      // Retry CB: track consecutive failures per tool name. We don't terminate
+      // when it trips — instead the agent sees the same error repeatedly and
+      // (per the system prompt) is expected to change approach. We expose the
+      // counter via session state so the UI can warn the user if it likes.
+      if (block.is_error) recordToolFailure(session.circuitBreakers, call.name)
+      else recordToolSuccess(session.circuitBreakers, call.name)
       yield {
         type: 'tool_call_result',
         id: call.id,

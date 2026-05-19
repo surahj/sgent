@@ -11,6 +11,13 @@ export interface SessionState {
   permissionMode: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions'
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number }
   lastEventId: number
+  // Circuit breaker counters that survive hibernation. `loopHashes` is
+  // intentionally per-turn and not persisted (would be misleading after a
+  // restore on the new turn).
+  circuitBreakers?: {
+    compressionFailures: number
+    retryFailures: Record<string, number>
+  }
 }
 
 export interface ProjectRow {
@@ -59,6 +66,7 @@ export function defaultSessionState(): SessionState {
     permissionMode: 'default',
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     lastEventId: 0,
+    circuitBreakers: { compressionFailures: 0, retryFailures: {} },
   }
 }
 

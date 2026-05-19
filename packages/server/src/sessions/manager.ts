@@ -137,6 +137,13 @@ export class SessionManager {
     core.totalInputTokens = state.cost.input
     core.totalOutputTokens = state.cost.output
     core.totalCacheReadTokens = state.cost.cacheRead
+    if (state.circuitBreakers) {
+      core.circuitBreakers = {
+        compressionFailures: state.circuitBreakers.compressionFailures,
+        retryFailures: { ...state.circuitBreakers.retryFailures },
+        loopHashes: {},
+      }
+    }
 
     const ms: ManagedSession = {
       core,
@@ -438,6 +445,13 @@ export class SessionManager {
     core.totalInputTokens = row.state.cost.input
     core.totalOutputTokens = row.state.cost.output
     core.totalCacheReadTokens = row.state.cost.cacheRead
+    if (row.state.circuitBreakers) {
+      core.circuitBreakers = {
+        compressionFailures: row.state.circuitBreakers.compressionFailures,
+        retryFailures: { ...row.state.circuitBreakers.retryFailures },
+        loopHashes: {},
+      }
+    }
 
     const ms: ManagedSession = {
       core,
@@ -522,6 +536,10 @@ export class SessionManager {
         ms.state.cost.output = ms.core.totalOutputTokens
         ms.state.cost.cacheRead = ms.core.totalCacheReadTokens
         ms.state.permissionMode = ms.core.permissionMode
+        ms.state.circuitBreakers = {
+          compressionFailures: ms.core.circuitBreakers.compressionFailures,
+          retryFailures: { ...ms.core.circuitBreakers.retryFailures },
+        }
         p.sessions.updateState(id, ms.state, ms.lastTurnAt)
         p.sessions.setStatus(id, ms.status === 'running' ? 'idle' : ms.status, ms.lastTurnAt)
       }

@@ -6,12 +6,13 @@ import { ToolUseCard } from './ToolUseCard.js'
 import { DeployCard } from './DeployCard.js'
 
 const TURN_REASON_LABELS: Record<string, string> = {
-  completed:              '✓ Done',
-  max_turns:              '⚠ Max turns reached',
-  aborted:                '✕ Aborted',
-  token_budget_exhausted: '⚠ Token budget exhausted',
-  unrecoverable_error:    '✕ Unrecoverable error',
-  permission_denied:      '✕ Permission denied',
+  completed:                  '✓ Done',
+  max_turns:                  '⚠ Max turns reached',
+  aborted:                    '✕ Aborted',
+  token_budget_exhausted:     '⚠ Token budget exhausted',
+  unrecoverable_error:        '✕ Unrecoverable error',
+  permission_denied:          '✕ Permission denied',
+  compression_circuit_open:   '✕ Compression failed (3×) — start a new session',
 }
 
 export function Messages() {
