@@ -32,20 +32,6 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
 
   const orchestrator = new SandboxOrchestrator({ sessionRepo: opened.sessions })
 
-  // Sweep leaked containers from prior crashed runs, then boot pool + hibernator
-  try {
-    const swept = await orchestrator.cleanupStale()
-    if (swept > 0) console.log(`(swept ${swept} stale container${swept > 1 ? 's' : ''})`)
-  } catch (err) {
-    console.warn('[startup] cleanupStale skipped (Docker may be down):', err instanceof Error ? err.message : err)
-  }
-  try {
-    await orchestrator.boot(dataDir)
-    const ps = orchestrator.poolStatus()
-    if (ps.capacity > 0) console.log(`[pool] warming ${ps.capacity} container(s)`)
-  } catch (err) {
-    console.warn('[startup] pool/hibernator boot skipped:', err instanceof Error ? err.message : err)
-  }
   if (opened.migration.from !== opened.migration.to) {
     console.log(`[db] migrated schema ${opened.migration.from} → ${opened.migration.to}`)
   }
@@ -86,11 +72,33 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
     serverStartedAt,
   })
 
+  // Bind the listener BEFORE warming the sandbox pool. Pool warm-up can take
+  // 30s+ on a cold Docker; binding first means /api/health and /api/login are
+  // responsive immediately and the SPA stops racing the boot. Requests that
+  // actually need a sandbox (session create/run) await pool readiness inside
+  // the orchestrator.
   await new Promise<void>((resolve) => {
     httpServer.listen(port, host, () => resolve())
   })
 
   console.log(`sgent server listening on http://${host}:${port}  auth=${auth.kind}`)
+
+  // Sweep leaked containers and warm the pool in the background.
+  void (async () => {
+    try {
+      const swept = await orchestrator.cleanupStale()
+      if (swept > 0) console.log(`(swept ${swept} stale container${swept > 1 ? 's' : ''})`)
+    } catch (err) {
+      console.warn('[startup] cleanupStale skipped (Docker may be down):', err instanceof Error ? err.message : err)
+    }
+    try {
+      await orchestrator.boot(dataDir)
+      const ps = orchestrator.poolStatus()
+      if (ps.capacity > 0) console.log(`[pool] warming ${ps.capacity} container(s)`)
+    } catch (err) {
+      console.warn('[startup] pool/hibernator boot skipped:', err instanceof Error ? err.message : err)
+    }
+  })()
 
   return {
     port,

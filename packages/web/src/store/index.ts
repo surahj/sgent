@@ -129,6 +129,11 @@ export const useStore = create<Store>((set, get) => ({
         const retryAfter = parseInt(res.headers.get('Retry-After') ?? '60', 10)
         return { ok: false, error: 'Too many attempts', retryAfter }
       }
+      if (res.status >= 500) {
+        // Vite proxy returns 5xx when the backend isn't reachable yet (race on
+        // boot) or has crashed. Don't mislabel that as a bad password.
+        return { ok: false, error: 'Server unreachable — is the backend running?' }
+      }
       return { ok: false, error: 'Invalid password' }
     } catch {
       return { ok: false, error: 'Network error' }

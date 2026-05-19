@@ -61,11 +61,29 @@ dev: ## Start backend (:8787) + frontend (:5173)
 	@( cd packages/server && \
 	   node --env-file=$(ROOT)/.env --watch --import tsx src/index.ts \
 	   >> $(ROOT)/logs/server.log 2>&1 ) & echo $$! > .dev.pids
-	@sleep 1
+	@printf "  waiting for backend (:8787)"
+	@for i in $$(seq 1 60); do \
+		if curl -fsS http://localhost:8787/api/health >/dev/null 2>&1; then \
+			printf " $(GREEN)ready$(RESET)\n"; break; \
+		fi; \
+		if [ "$$i" = "60" ]; then \
+			printf " $(YELLOW)timeout$(RESET) — see logs/server.log\n"; exit 1; \
+		fi; \
+		printf "."; sleep 0.5; \
+	done
 	@( cd packages/web && \
 	   ./node_modules/.bin/vite \
 	   >> $(ROOT)/logs/web.log 2>&1 ) & echo $$! >> .dev.pids
-	@sleep 1
+	@printf "  waiting for frontend (:5173)"
+	@for i in $$(seq 1 30); do \
+		if curl -fsS http://localhost:5173 >/dev/null 2>&1; then \
+			printf " $(GREEN)ready$(RESET)\n"; break; \
+		fi; \
+		if [ "$$i" = "30" ]; then \
+			printf " $(YELLOW)timeout$(RESET) — see logs/web.log\n"; exit 1; \
+		fi; \
+		printf "."; sleep 0.5; \
+	done
 	@printf "\n$(GREEN)$(BOLD)Sgent is running$(RESET)\n"
 	@printf "  App      → $(CYAN)http://localhost:5173$(RESET)\n"
 	@printf "  API      → $(CYAN)http://localhost:8787$(RESET)\n"
