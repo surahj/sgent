@@ -9,6 +9,7 @@ import {
 } from '@sgent/core'
 import { createApp } from './app.js'
 import { resolveAuth } from './auth.js'
+import { CaddyManager } from './caddy/manager.js'
 import { SessionManager } from './sessions/manager.js'
 import { SessionFanout } from './ws/fanout.js'
 import { attachWsServer } from './ws/server.js'
@@ -37,6 +38,13 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   }
 
   const fanout = new SessionFanout()
+  const caddy = new CaddyManager({
+    externalCaddy: process.env['SGENT_CADDY_EXTERNAL'] === '1',
+    // Pipe Caddy's stdout/stderr to our own stderr so diagnostics (config
+    // errors, route-add failures) show up in logs/server.log next to the
+    // rest of the server output.
+    logStream: process.stderr,
+  })
   const manager = new SessionManager({
     fanout,
     orchestrator,
@@ -50,6 +58,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
       rules: opened.rules,
     },
     serverStartedAt,
+    caddy,
   })
   manager.boot()
 
@@ -100,12 +109,18 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
     }
   })()
 
+  // Caddy boot is best-effort: if the binary isn't installed or the admin
+  // API never comes up, preview routes silently no-op. Don't block the
+  // HTTP listener or the pool warm-up on it.
+  void caddy.boot()
+
   return {
     port,
     close: async () => {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()))
       await manager.shutdown()
       await orchestrator.shutdown()
+      await caddy.shutdown()
     },
   }
 }

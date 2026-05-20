@@ -1,6 +1,7 @@
 import {
   agentLoop,
   appendUserMessage,
+  createProcessManager,
   createSession as createCoreSession,
   DEFAULT_PROJECT_ID,
   defaultSessionState,
@@ -11,6 +12,7 @@ import {
   type Message,
   type MessageRepo,
   type PermissionMode,
+  type ProcessManager,
   type ProjectRepo,
   type PromptResponse,
   type ResolverContext,
@@ -24,6 +26,7 @@ import {
   type ToolRegistry,
 } from '@sgent/core'
 import type { SessionFanout } from '../ws/fanout.js'
+import type { CaddyManager } from '../caddy/manager.js'
 import type { PromptRequest } from '@sgent/core'
 
 export interface SessionListing {
@@ -52,6 +55,10 @@ interface ManagedSession {
   turn: number
   persistedFrom: number
   state: SessionState
+  // Per-session named-process registry. Tools (start_dev_server, abort_process)
+  // read/write this via SandboxContext.processManager; survives turns but is
+  // discarded on hibernate (procs die with the container).
+  processManager: ProcessManager
 }
 
 export type SendMessageResult =
@@ -74,6 +81,9 @@ export interface SessionManagerOptions {
   persistence?: PersistenceDeps
   ctxFactory?: (sessionId: string) => Promise<SandboxContext>
   serverStartedAt?: number
+  // Optional: when present, preview:available events trigger Caddy route
+  // registration and session deletion cleans up routes. Absent in tests.
+  caddy?: CaddyManager
 }
 
 function ruleRowToRule(row: RuleRow): Rule {
@@ -155,6 +165,7 @@ export class SessionManager {
       turn: 0,
       persistedFrom: 0,
       state,
+      processManager: createProcessManager(),
     }
     this.sessions.set(id, ms)
     this.hydrated.add(id)
@@ -214,9 +225,37 @@ export class SessionManager {
           // best effort
         }
       }
+      // Drop any preview routes Caddy may have for this session.
+      void this.opts.caddy?.removeSession(id)
       return true
     }
     return false
+  }
+
+  /**
+   * Register a Caddy route for a preview server. Prefers Docker-published
+   * host port mapping (works on macOS + Linux) and falls back to the
+   * container's bridge IP if no mapping was set up (Linux-only path,
+   * matches the v0.4 plan).
+   */
+  private async registerPreviewRoute(sessionId: string, port: number): Promise<void> {
+    const caddy = this.opts.caddy
+    if (!caddy) return
+    const hostPort = this.opts.orchestrator.getPreviewHostPort(sessionId, port)
+    if (hostPort !== undefined) {
+      await caddy.addRoute({
+        sessionId,
+        port,
+        // 127.0.0.1 is the only loopback Docker binds published ports to in
+        // our config; the path-strip handler still sees the original port.
+        upstreamHost: '127.0.0.1',
+        upstreamPort: hostPort,
+      })
+      return
+    }
+    const ip = this.opts.orchestrator.getContainerIp(sessionId)
+    const upstreamHost = ip && ip.length > 0 ? ip : '127.0.0.1'
+    await caddy.addRoute({ sessionId, port, upstreamHost })
   }
 
   abort(id: string): boolean {
@@ -274,6 +313,11 @@ export class SessionManager {
     this.opts.orchestrator.trackActivity(id)
 
     if (!ms.ctx) {
+      // Detect a hibernation→restore: the DB will say 'hibernated' before
+      // ensureContainer brings the container back up. We use the snapshot
+      // BEFORE calling ensureContainer because ensureContainer flips the
+      // status to running.
+      const dbStatusBefore = this.opts.persistence?.sessions.get(id)?.status
       try {
         ms.ctx = this.opts.ctxFactory
           ? await this.opts.ctxFactory(id)
@@ -288,6 +332,38 @@ export class SessionManager {
           recoverable: false,
         })
         return { accepted: true }
+      }
+      // Tools (start_dev_server, abort_process) need processManager + the
+      // ability to fan events out mid-turn (preview:available).
+      ms.ctx.sessionId = id
+      ms.ctx.processManager = ms.processManager
+      ms.ctx.emitEvent = (event) => {
+        this.opts.fanout.publish(id, { type: 'agent', event })
+        if (event.type === 'preview:available') {
+          void this.registerPreviewRoute(id, event.port)
+        } else if (event.type === 'preview:unavailable') {
+          void this.opts.caddy?.removeRoute(id, event.port)
+        }
+      }
+      // If we just restored from hibernate, every named process the old
+      // container had running is now dead. Mark them crashed and emit
+      // preview:unavailable for any that had an active port so the UI
+      // (and Caddy) drop the stale preview.
+      if (dbStatusBefore === 'hibernated') {
+        const affected = ms.processManager.reconcile()
+        for (const name of affected) {
+          const proc = ms.processManager.get(name)
+          if (proc?.port !== undefined) {
+            const ev: AgentEvent = {
+              type: 'preview:unavailable',
+              sessionId: id,
+              port: proc.port,
+              reason: 'restored',
+            }
+            this.opts.fanout.publish(id, { type: 'agent', event: ev })
+            void this.opts.caddy?.removeRoute(id, proc.port)
+          }
+        }
       }
     }
 
@@ -463,6 +539,7 @@ export class SessionManager {
       turn: p.messages.maxPosition(id).turn,
       persistedFrom: messages.length,
       state: row.state,
+      processManager: createProcessManager(),
     }
     this.sessions.set(id, ms)
     this.hydrated.add(id)
@@ -516,6 +593,14 @@ export class SessionManager {
               if (val?.path) fanout.publish(id, { type: 'file:changed', path: val.path, mtime: Date.now() })
             } catch { /* non-JSON result, ignore */ }
           }
+        }
+        if (ev.type === 'preview:available') {
+          const pe = ev as Extract<AgentEvent, { type: 'preview:available' }>
+          void this.registerPreviewRoute(id, pe.port)
+        }
+        if (ev.type === 'preview:unavailable') {
+          const pe = ev as Extract<AgentEvent, { type: 'preview:unavailable' }>
+          void this.opts.caddy?.removeRoute(id, pe.port)
         }
       }
       ms.lastTurnAt = Date.now()

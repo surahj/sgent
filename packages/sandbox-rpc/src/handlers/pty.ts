@@ -75,7 +75,70 @@ export function makePtyManager(workspace: Workspace, ws: WebSocket) {
     try { state.term.kill() } catch { /* already gone */ }
   }
 
+  /**
+   * Spawn an arbitrary command in a PTY without going through the pty:open
+   * control message. Used by the start_dev_server RPC: the agent picks the
+   * command, we wrap it in `bash -c` so shell features (pipes, &&) work, and
+   * stream output back over the same `pty:*` channel the terminal pane uses.
+   *
+   * Returns `null` if the spawn failed (which is reported as an RPC error
+   * rather than a pty:error event so the agent's tool wrapper can surface it).
+   */
+  function spawnCommand(args: {
+    ptyId: string
+    command: string
+    cwd?: string
+    cols?: number
+    rows?: number
+  }): { pid: number } | { error: string } {
+    if (ptys.has(args.ptyId)) return { error: 'PTY id already in use' }
+    try {
+      const cwd = args.cwd ?? workspace.root
+      const term = pty.spawn('bash', ['-lc', args.command], {
+        name: 'xterm-256color',
+        cols: Math.max(1, args.cols || 120),
+        rows: Math.max(1, args.rows || 30),
+        cwd,
+        env: { ...process.env as Record<string, string>, TERM: 'xterm-256color' },
+      })
+      const state: PtyState = {
+        term,
+        throttle: { bytesSent: 0, windowStart: Date.now(), buffer: '', dropped: false },
+        idleTimer: setTimeout(() => closePty(args.ptyId), IDLE_TIMEOUT_MS),
+      }
+      ptys.set(args.ptyId, state)
+
+      // Emit a synthetic pty:opened so the agent's onPtyEvent subscribers
+      // see the same lifecycle as a user-opened terminal.
+      sendEvent({ kind: 'pty:opened', ptyId: args.ptyId, pid: term.pid })
+
+      term.onData((data: string) => {
+        const s = ptys.get(args.ptyId)
+        if (!s) return
+        resetIdle(args.ptyId, s)
+        throttledOutput(args.ptyId, s, data)
+      })
+
+      term.onExit(({ exitCode, signal }: { exitCode: number; signal?: number }) => {
+        const s = ptys.get(args.ptyId)
+        if (s) {
+          flushBuffer(args.ptyId, s)
+          clearTimeout(s.idleTimer)
+          ptys.delete(args.ptyId)
+        }
+        sendEvent({ kind: 'pty:exit', ptyId: args.ptyId, exitCode: exitCode ?? null, signal: signal ?? null })
+      })
+
+      return { pid: term.pid }
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
   return {
+    spawnCommand,
+    closePty,
+
     handle(msg: PtyControl) {
       switch (msg.kind) {
         case 'pty:open': {

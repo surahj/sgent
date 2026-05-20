@@ -1,10 +1,12 @@
 import { WebSocketServer } from 'ws'
+import { makeAbortProcessHandler } from './handlers/abort-process.js'
 import { makeDeleteFileHandler } from './handlers/delete-file.js'
 import { makeListDirHandler } from './handlers/list-dir.js'
 import { makeMoveFileHandler } from './handlers/move-file.js'
 import { makePtyManager } from './handlers/pty.js'
 import { makeReadFileHandler } from './handlers/read-file.js'
 import { makeRunCommandHandler } from './handlers/run-command.js'
+import { makeSearchTextHandler } from './handlers/search-text.js'
 import { makeWriteFileHandler } from './handlers/write-file.js'
 import {
   isRpcRequest,
@@ -21,19 +23,29 @@ export interface ServerOptions {
 }
 
 export function startServer(opts: ServerOptions): { wss: WebSocketServer; close: () => Promise<void> } {
-  const handlers: Record<string, Handler> = {
+  // Connection-independent handlers. The PTY-dependent ones (start_dev_server,
+  // abort_process) are built per-connection below so they can reach ptyMgr.
+  const staticHandlers: Record<string, Handler> = {
     read_file: makeReadFileHandler(opts.workspace),
     write_file: makeWriteFileHandler(opts.workspace),
     list_dir: makeListDirHandler(opts.workspace),
     run_command: makeRunCommandHandler(opts.workspace),
     delete_file: makeDeleteFileHandler(opts.workspace),
     move_file: makeMoveFileHandler(opts.workspace),
+    search_text: makeSearchTextHandler(opts.workspace),
   }
 
   const wss = new WebSocketServer({ host: opts.host ?? '127.0.0.1', port: opts.port })
 
   wss.on('connection', (ws) => {
     const ptyMgr = makePtyManager(opts.workspace, ws)
+    // Build per-connection handlers that need access to this connection's PTY
+    // manager (lets us close the PTY when SIGTERM-ing a tracked process).
+    const handlers: Record<string, Handler> = {
+      ...staticHandlers,
+      start_dev_server: makeStartDevServerHandler(ptyMgr),
+      abort_process: makeAbortProcessHandler({ closePty: ptyMgr.closePty }),
+    }
 
     ws.on('message', async (raw) => {
       let parsed: unknown
@@ -92,6 +104,36 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
     })
 
   return { wss, close }
+}
+
+// ── start_dev_server handler ──────────────────────────────────────────────────
+// Built per-connection so it can grab a PTY from the same ptyMgr the user's
+// terminal pane uses. The tool wrapper in core subscribes to pty:* events on
+// the same WS connection to detect when the dev server opens a port.
+type PtyMgr = ReturnType<typeof makePtyManager>
+
+function makeStartDevServerHandler(ptyMgr: PtyMgr): Handler {
+  return async function startDevServerHandler(input: unknown): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+    if (typeof input !== 'object' || input === null) {
+      return { ok: false, error: 'Invalid input: expected object' }
+    }
+    const o = input as Record<string, unknown>
+    const name = o['name']
+    const command = o['command']
+    const cwd = o['cwd']
+    if (typeof name !== 'string' || name.length === 0) {
+      return { ok: false, error: 'Invalid input: name must be non-empty string' }
+    }
+    if (typeof command !== 'string' || command.length === 0) {
+      return { ok: false, error: 'Invalid input: command must be non-empty string' }
+    }
+    const ptyId = `devserver-${name}-${Date.now().toString(36)}`
+    const spawnArgs: { ptyId: string; command: string; cwd?: string } = { ptyId, command }
+    if (typeof cwd === 'string' && cwd.length > 0) spawnArgs.cwd = cwd
+    const result = ptyMgr.spawnCommand(spawnArgs)
+    if ('error' in result) return { ok: false, error: result.error }
+    return { ok: true, value: { ptyId, pid: result.pid } }
+  }
 }
 
 // Direct-execution entry point: only run the server if this file is the

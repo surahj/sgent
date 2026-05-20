@@ -28,7 +28,13 @@ export const abortProcessTool: Tool<Input, Output> = {
       ctx.processManager!.updateStatus(input.name, 'stopped')
     }
 
-    const result = await ctx.rpcClient.call<{ killed: boolean }>('abort_process', { name: input.name })
+    // Nothing to kill if we never started it. Treat as idempotent success.
+    if (!proc) return { ok: true, value: { name: input.name, wasRunning: false } }
+
+    const result = await ctx.rpcClient.call<{ killed: boolean }>('abort_process', {
+      pid: proc.pid,
+      ptyId: proc.ptyId,
+    })
 
     // ESRCH = process already gone — idempotent success
     if (!result.ok && (result.error?.includes('ESRCH') ?? false)) {

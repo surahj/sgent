@@ -81,9 +81,33 @@ interface FilesSlice {
   removeFile: (path: string) => Promise<void>
 }
 
+export type PreviewStatus = 'empty' | 'loading' | 'loaded' | 'error' | 'crashed'
+export type CenterTab = 'editor' | 'preview' | 'split'
+
+interface PreviewSlice {
+  preview: {
+    // Same-origin URL the iframe loads. Empty until preview:available fires.
+    url: string | null
+    // Dev-server port reported by the agent.
+    port: number | null
+    status: PreviewStatus
+    // When set, the user has seen the latest update — used to drive the
+    // blue-dot indicator on the Preview tab when they're on another tab.
+    unread: boolean
+    // 'restored' / 'crashed' / 'stopped' — drives the URL bar copy.
+    lastReason: 'crashed' | 'stopped' | 'restored' | null
+  }
+  centerTab: CenterTab
+  setCenterTab: (tab: CenterTab) => void
+  onPreviewAvailable: (port: number) => void
+  onPreviewUnavailable: (port: number, reason: 'crashed' | 'stopped' | 'restored') => void
+  setPreviewStatus: (status: PreviewStatus) => void
+  resetPreview: () => void
+}
+
 // ── Combined store ────────────────────────────────────────────────────────────
 
-type Store = ToastSlice & AuthSlice & SessionSlice & PtySlice & FilesSlice
+type Store = ToastSlice & AuthSlice & SessionSlice & PtySlice & FilesSlice & PreviewSlice
 
 let toastSeq = 0
 
@@ -179,7 +203,19 @@ export const useStore = create<Store>((set, get) => ({
     const s = await res.json() as SessionDetailDto
     if (myToken !== selectToken) return   // check again after second await
     const historyEvents = historyEventsFromMessages(s.messages ?? [])
-    set({ current: s as unknown as SessionDto, events: historyEvents as (AgentEvent | UserMessageEvent)[], pendingPrompt: null, status: 'idle', tree: {}, openFiles: [], activeFile: null, terminals: [], activePtyId: null })
+    set({
+      current: s as unknown as SessionDto,
+      events: historyEvents as (AgentEvent | UserMessageEvent)[],
+      pendingPrompt: null,
+      status: 'idle',
+      tree: {},
+      openFiles: [],
+      activeFile: null,
+      terminals: [],
+      activePtyId: null,
+      preview: { url: null, port: null, status: 'empty', unread: false, lastReason: null },
+      centerTab: 'editor',
+    })
 
     wsClient.disconnect()
     wsClient.connect(id)
@@ -203,6 +239,14 @@ export const useStore = create<Store>((set, get) => ({
           `Context compressed (${e.messagesCompressed} messages summarized)`,
           'info',
         )
+      }
+      if (event.type === 'preview:available') {
+        const e = event as Extract<AgentEvent, { type: 'preview:available' }>
+        get().onPreviewAvailable(e.port)
+      }
+      if (event.type === 'preview:unavailable') {
+        const e = event as Extract<AgentEvent, { type: 'preview:unavailable' }>
+        get().onPreviewUnavailable(e.port, e.reason)
       }
     }))
     wsCleanups.push(wsClient.on('permission:prompt', (ev) => {
@@ -526,5 +570,56 @@ export const useStore = create<Store>((set, get) => ({
         tree: {},  // invalidate tree
       }))
     } catch { get().addToast('Error deleting file', 'error') }
+  },
+
+  // ── Preview ──
+  preview: { url: null, port: null, status: 'empty', unread: false, lastReason: null },
+  centerTab: 'editor',
+
+  setCenterTab(tab) {
+    set((st) => ({
+      centerTab: tab,
+      // Clearing unread when the user views the Preview tab.
+      preview: tab === 'preview' ? { ...st.preview, unread: false } : st.preview,
+    }))
+  },
+
+  onPreviewAvailable(port) {
+    const sid = get().current?.id
+    if (!sid) return
+    // Same-origin URL via the Vite proxy → Caddy → container:port
+    const url = `/preview/${sid}/${port}/`
+    set((st) => ({
+      preview: {
+        url,
+        port,
+        status: 'loading',
+        // Mark unread only if the user isn't already looking at the preview.
+        unread: st.centerTab !== 'preview',
+        lastReason: null,
+      },
+      // Auto-switch to the preview tab the first time a session opens a port.
+      // If the user has explicitly picked split, leave them there.
+      centerTab: st.centerTab === 'editor' ? 'preview' : st.centerTab,
+    }))
+  },
+
+  onPreviewUnavailable(_port, reason) {
+    set((st) => ({
+      preview: {
+        ...st.preview,
+        status: reason === 'restored' ? 'empty' : 'crashed',
+        lastReason: reason,
+        url: reason === 'restored' ? null : st.preview.url,
+      },
+    }))
+  },
+
+  setPreviewStatus(status) {
+    set((st) => ({ preview: { ...st.preview, status } }))
+  },
+
+  resetPreview() {
+    set({ preview: { url: null, port: null, status: 'empty', unread: false, lastReason: null } })
   },
 }))

@@ -139,6 +139,7 @@ Containers run as non-root, with dropped Linux capabilities, no host path mounts
 
 - **API key storage (v1):** env var only (`ANTHROPIC_API_KEY` in `.env`). No UI paste field, no SQLite storage.
 - **Preview routing:** path-based by default (`/preview/<session>/<port>/`). Subdomain mode documented for self-hosters with wildcard DNS.
+- **Caddy in dev:** requires `caddy` on PATH (`brew install caddy` on macOS). Sgent spawns Caddy as a child process at startup; admin API on `127.0.0.1:2019`, HTTP listener on `:8080`. Vite proxies `/preview/*` → `:8080` so previews are same-origin. If Caddy is absent, the rest of the app runs fine and preview URLs are silently disabled. Override the binary with `SGENT_CADDY_BIN`; set `SGENT_CADDY_EXTERNAL=1` in Docker Compose to adopt a sidecar instance instead of spawning.
 - **Sandbox base image:** `ghcr.io/[org]/sgent-sandbox:latest` — Ubuntu 24.04 + Node 22 + Python 3.12 + build tools + RPC agent. Target < 800 MB. Override via `SGENT_SANDBOX_IMAGE`.
 - **Edit conflicts:** last-write-wins + toast notification to the user.
 - **Sandbox hibernation:** auto-hibernate after 10 min idle; snapshot `/workspace`, kill container, restore on next message (target < 3s restore).

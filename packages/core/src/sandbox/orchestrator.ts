@@ -26,6 +26,13 @@ export interface OrchestratorOptions {
 interface ContainerSession {
   containerId: string
   hostPort: number
+  // Container's IP on whichever Docker network it joined. Used by Caddy on
+  // Linux Docker to route preview traffic directly to the dev server.
+  containerIp: string
+  // Map from container preview port → host port that Docker bound it to.
+  // Used on macOS Docker Desktop where bridge IPs aren't routable from the
+  // host — Caddy must proxy via 127.0.0.1:<host_port> instead.
+  previewHostPorts: Record<number, number>
   ctx: SandboxContext
 }
 
@@ -181,6 +188,12 @@ export class SandboxOrchestrator {
       void this.killById(warm.id) // fire-and-forget; don't block session start
     }
 
+    // Pre-publish the canonical preview port (3000) so Caddy on the host
+    // can reach the dev server via 127.0.0.1:<host_port>. On macOS Docker
+    // Desktop, container bridge IPs aren't routable from the host — only
+    // published ports are reachable. The system prompt requires the agent
+    // to bind dev servers on port 3000 specifically so this single mapping
+    // covers every preview.
     const container = await this.docker.createContainer({
       Image: this.image,
       name: `sgent-${sessionId}`,
@@ -189,9 +202,12 @@ export class SandboxOrchestrator {
         'sgent.session': sessionId,
         'sgent.created': new Date().toISOString(),
       },
-      ExposedPorts: { '7700/tcp': {} },
+      ExposedPorts: { '7700/tcp': {}, '3000/tcp': {} },
       HostConfig: {
-        PortBindings: { '7700/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }] },
+        PortBindings: {
+          '7700/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }],
+          '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }],
+        },
         Memory: this.memoryBytes,
         NanoCpus: this.nanoCpus,
         SecurityOpt: ['no-new-privileges'],
@@ -208,6 +224,19 @@ export class SandboxOrchestrator {
       if (!hostPort || Number.isNaN(hostPort)) {
         throw new Error('container did not expose RPC port')
       }
+      // Container IP: prefer the explicit network entry, fall back to the
+      // legacy top-level field. Empty string is treated as "use host:hostPort"
+      // by callers so dev mode without a configured network still works.
+      const networks = info.NetworkSettings.Networks ?? {}
+      const firstNet = Object.values(networks)[0] as { IPAddress?: string } | undefined
+      const containerIp = firstNet?.IPAddress || info.NetworkSettings.IPAddress || ''
+
+      // Pull the published host ports for any preview ports we exposed.
+      // On macOS this is the only way Caddy (running on the host) can reach
+      // the dev server.
+      const previewHostPorts: Record<number, number> = {}
+      const port3000 = info.NetworkSettings.Ports['3000/tcp']?.[0]?.HostPort
+      if (port3000) previewHostPorts[3000] = parseInt(port3000, 10)
 
       const rpcClient = await this.waitForRpc('127.0.0.1', hostPort)
       const ctx: SandboxContext = {
@@ -217,7 +246,7 @@ export class SandboxOrchestrator {
         readFileStateCache: createReadFileStateCache(),
       }
 
-      this.sessions.set(sessionId, { containerId: container.id, hostPort, ctx })
+      this.sessions.set(sessionId, { containerId: container.id, hostPort, containerIp, previewHostPorts, ctx })
 
       // Register with hibernator for idle tracking
       if (this.hibernator) {
@@ -274,6 +303,27 @@ export class SandboxOrchestrator {
 
   getHostPort(sessionId: string): number | undefined {
     return this.sessions.get(sessionId)?.hostPort
+  }
+
+  /**
+   * Container IP for Caddy preview routing. Empty string means the container
+   * isn't on a Docker network we can reach by IP (e.g. host network mode in
+   * some dev configs) — callers should fall back to `127.0.0.1` and let the
+   * sandbox's published port handle the connection.
+   */
+  getContainerIp(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.containerIp
+  }
+
+  /**
+   * Host port that Docker bound the given container preview port to. Used
+   * by Caddy on macOS where bridge-network container IPs aren't routable
+   * from the host — proxying to `127.0.0.1:<host_port>` works on both
+   * macOS Docker Desktop and Linux Docker, so callers should prefer this
+   * over getContainerIp + container port.
+   */
+  getPreviewHostPort(sessionId: string, containerPort: number): number | undefined {
+    return this.sessions.get(sessionId)?.previewHostPorts[containerPort]
   }
 
   getRpcClient(sessionId: string): SandboxRpcClientImpl | null {

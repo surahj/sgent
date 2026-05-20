@@ -9,6 +9,7 @@
     "start": "node --env-file=../../.env --import tsx src/index.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "bun test",
     "smoke": "node --env-file=../../.env --import tsx src/__smoke.ts",
     "smoke:persist": "node --env-file=../../.env --import tsx src/__smoke-persist.ts"
   },

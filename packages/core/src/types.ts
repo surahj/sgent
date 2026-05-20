@@ -46,6 +46,7 @@ export type AgentEvent =
   | { type: 'permission:resolved'; promptId: string; decision: 'allow' | 'deny'; via: 'hook' | 'rule' | 'tool' | 'mode' | 'prompt' | 'timeout'; ruleId?: string }
   | { type: 'permission:timeout'; promptId: string }
   | { type: 'preview:available'; sessionId: string; port: number; url: string }
+  | { type: 'preview:unavailable'; sessionId: string; port: number; reason: 'crashed' | 'stopped' | 'restored' }
   | { type: 'deploy:done'; url: string; projectName: string }
   | { type: 'context:compressed'; messagesCompressed: number }
 

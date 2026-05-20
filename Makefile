@@ -56,6 +56,18 @@ dev: ## Start backend (:8787) + frontend (:5173)
 	@if ! docker info >/dev/null 2>&1; then \
 		printf "$(YELLOW)Docker is not running$(RESET)\n"; exit 1; \
 	fi
+	@# Detect better-sqlite3 ABI mismatch (multiple Node versions on PATH
+	@# can leave the .node binary built for a different MODULE_VERSION than
+	@# the active Node). Auto-rebuild and re-verify before the backend
+	@# tries to load it. Probe from packages/core where the dep is resolvable.
+	@if ! ( cd packages/core && node -e "require('better-sqlite3')" >/dev/null 2>&1 ); then \
+		printf "$(YELLOW)→ better-sqlite3 ABI mismatch — auto-rebuilding for $$(node --version)...$(RESET)\n"; \
+		pnpm rebuild better-sqlite3 >/dev/null 2>&1 || true; \
+		if ! ( cd packages/core && node -e "require('better-sqlite3')" >/dev/null 2>&1 ); then \
+			printf "$(YELLOW)Auto-rebuild failed. Run $(CYAN)make rebuild-native$(RESET) manually.$(RESET)\n"; exit 1; \
+		fi; \
+		printf "  $(GREEN)rebuilt for $$(node --version)$(RESET)\n"; \
+	fi
 	@mkdir -p logs
 	@printf "$(BOLD)→ Starting Sgent...$(RESET)\n"
 	@( cd packages/server && \
