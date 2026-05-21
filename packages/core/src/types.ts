@@ -183,4 +183,6 @@ export interface CallModelOptions {
 
 export interface LLMProvider {
   stream(options: CallModelOptions): AsyncIterable<ModelEvent>
+  /** Provider-suggested default model; used when the caller does not specify one. */
+  readonly defaultModel: string
 }

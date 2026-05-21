@@ -11,9 +11,12 @@ import type {
 
 export class AnthropicProvider implements LLMProvider {
   private client: Anthropic
+  readonly defaultModel: string
 
-  constructor(apiKey: string) {
+  constructor(apiKey: string, opts: { defaultModel?: string } = {}) {
     this.client = new Anthropic({ apiKey })
+    this.defaultModel =
+      opts.defaultModel ?? process.env['ANTHROPIC_MODEL'] ?? 'claude-sonnet-4-6'
   }
 
   async *stream(options: CallModelOptions): AsyncIterable<ModelEvent> {

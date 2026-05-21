@@ -42,6 +42,7 @@ function assert(cond: unknown, label: string): void {
 }
 
 class MockProvider implements LLMProvider {
+  readonly defaultModel = 'mock-model'
   constructor(private readonly script: (opts: CallModelOptions) => AsyncIterable<ModelEvent>) {}
   stream(opts: CallModelOptions): AsyncIterable<ModelEvent> {
     return this.script(opts)

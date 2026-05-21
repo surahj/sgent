@@ -53,7 +53,7 @@ export async function* agentLoop(
     registry,
     ctx,
     resolverCtx,
-    model = 'claude-sonnet-4-6',
+    model = provider.defaultModel,
     maxTurns = 50,
     contextWindow = DEFAULT_CONTEXT_WINDOW,
   } = options

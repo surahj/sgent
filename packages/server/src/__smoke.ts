@@ -48,6 +48,7 @@ function eq<T>(actual: T, expected: T, label: string): void {
 
 // ── Mock LLM provider ─────────────────────────────────────────────────────────
 class MockProvider implements LLMProvider {
+  readonly defaultModel = 'mock-model'
   constructor(
     private readonly script: (opts: CallModelOptions) => AsyncIterable<ModelEvent>,
   ) {}

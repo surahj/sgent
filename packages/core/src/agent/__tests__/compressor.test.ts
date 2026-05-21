@@ -12,6 +12,7 @@ import {
 
 function fixedSummaryProvider(summary: string): LLMProvider {
   return {
+    defaultModel: 'test-model',
     stream(_opts: CallModelOptions): AsyncIterable<ModelEvent> {
       return (async function* () {
         yield { type: 'text_delta', delta: summary } satisfies ModelEvent
@@ -23,6 +24,7 @@ function fixedSummaryProvider(summary: string): LLMProvider {
 
 function failingProvider(error: Error): LLMProvider {
   return {
+    defaultModel: 'test-model',
     stream(_opts: CallModelOptions): AsyncIterable<ModelEvent> {
       return (async function* () {
         yield { type: 'error', error } satisfies ModelEvent
@@ -33,6 +35,7 @@ function failingProvider(error: Error): LLMProvider {
 
 function emptyProvider(): LLMProvider {
   return {
+    defaultModel: 'test-model',
     stream(_opts: CallModelOptions): AsyncIterable<ModelEvent> {
       return (async function* () {
         yield { type: 'message_stop', usage: { inputTokens: 0, outputTokens: 0 } } satisfies ModelEvent
