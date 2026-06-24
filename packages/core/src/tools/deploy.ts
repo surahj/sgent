@@ -135,7 +135,7 @@ async function runWranglerDeploy(ctx: SandboxContext, input: Input): Promise<Dep
     'wrangler pages deploy',
     input.projectPath,
     `--project-name ${input.projectName}`,
-    '--production-branch main',
+    '--branch main',
   ].join(' ')
 
   const result = await ctx.rpcClient!.call<RunCommandResult>('run_command', {

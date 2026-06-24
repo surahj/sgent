@@ -74,8 +74,12 @@ The \`deploy\` tool publishes a static build directory to Cloudflare Pages via W
 
 **Next.js static export workflow:**
 1. Ensure \`next.config.js\` (or \`next.config.mjs\`) has \`output: 'export'\`.
-2. Build: \`npm run build\` — this produces an \`out/\` directory.
-3. Deploy: call the \`deploy\` tool with \`{ projectPath: "out", projectName: "your-project-name" }\`.
+2. Create \`/workspace/.babelrc\` with content \`{"presets":["next/babel"]}\` — this is required in this sandbox because the SWC Rust compiler crashes (SIGBUS) in the Docker environment. With .babelrc present, Next.js uses Babel instead.
+3. Remove the SWC binary so Next.js doesn't try to load it: \`mv node_modules/@next/swc-linux-arm64-gnu/next-swc.linux-arm64-gnu.node /tmp/ 2>/dev/null; true\`
+4. Build: \`npm run build\` — this produces an \`out/\` directory.
+5. Deploy: call the \`deploy\` tool with \`{ projectPath: "out", projectName: "your-project-name" }\`.
+
+If \`npm run build\` exits with "Bus error" or exit code 135, it means SWC loaded and crashed — retry steps 2–3 then rebuild.
 
 **Other frameworks:**
 - Vite → build output is \`dist/\`; use \`projectPath: "dist"\`.
