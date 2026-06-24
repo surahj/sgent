@@ -10,6 +10,16 @@ const DEFAULT_IMAGE = process.env['SGENT_SANDBOX_IMAGE'] ?? 'sgent-sandbox:local
 const READY_POLL_INTERVAL_MS = 250
 const READY_MAX_ATTEMPTS = 40 // 10s total
 
+// Env vars forwarded from the host into every sandbox container. This lets
+// the deploy tool (wrangler) authenticate without baking credentials into the
+// image, and lets any agent-spawned process reach external APIs.
+const ENV_PASSTHROUGH = [
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+] as const
+
 export interface OrchestratorOptions {
   image?: string
   memoryBytes?: number
@@ -253,6 +263,10 @@ export class SandboxOrchestrator {
     // published ports are reachable. The system prompt requires the agent
     // to bind dev servers on port 3000 specifically so this single mapping
     // covers every preview.
+    const sandboxEnv = ENV_PASSTHROUGH
+      .filter((k) => process.env[k])
+      .map((k) => `${k}=${process.env[k]}`)
+
     const container = await this.docker.createContainer({
       Image: this.image,
       name: `sgent-${sessionId}`,
@@ -261,6 +275,7 @@ export class SandboxOrchestrator {
         'sgent.session': sessionId,
         'sgent.created': new Date().toISOString(),
       },
+      Env: sandboxEnv,
       ExposedPorts: { '7700/tcp': {}, '3000/tcp': {} },
       HostConfig: {
         PortBindings: {

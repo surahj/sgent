@@ -48,6 +48,11 @@ RUN apt-get update \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 
+# Wrangler CLI for Cloudflare Pages deployments. Install globally as root so
+# the sandbox user can invoke it without npx (which adds ~10 s of download on
+# every deploy). Pin to wrangler@3 for stable Pages API surface.
+RUN npm install -g wrangler@3 --no-audit --no-fund --silent
+
 # Non-root user; /workspace is the only writable area for the agent
 RUN useradd -ms /bin/bash sandbox \
  && mkdir -p /workspace \
