@@ -95,7 +95,11 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   // Sweep leaked containers and warm the pool in the background.
   void (async () => {
     try {
-      const swept = await orchestrator.cleanupStale()
+      // Preserve containers for sessions still in the DB so dev servers
+      // survive backend restarts (tsx --watch). Only orphaned containers
+      // (no matching session row) are removed.
+      const activeSessionIds = new Set(opened.sessions.list().map((s) => s.id))
+      const swept = await orchestrator.cleanupStale(activeSessionIds)
       if (swept > 0) console.log(`(swept ${swept} stale container${swept > 1 ? 's' : ''})`)
     } catch (err) {
       console.warn('[startup] cleanupStale skipped (Docker may be down):', err instanceof Error ? err.message : err)

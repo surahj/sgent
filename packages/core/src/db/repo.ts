@@ -18,6 +18,9 @@ export interface SessionState {
     compressionFailures: number
     retryFailures: Record<string, number>
   }
+  // Container ports that have active preview routes in Caddy. Persisted so
+  // routes can be replayed after a backend restart that preserves the container.
+  previewPorts?: number[]
 }
 
 export interface ProjectRow {

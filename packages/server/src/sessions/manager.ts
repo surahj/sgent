@@ -364,6 +364,18 @@ export class SessionManager {
             void this.opts.caddy?.removeRoute(id, proc.port)
           }
         }
+        // Clear persisted preview ports — the container was restored fresh.
+        if (ms.state.previewPorts?.length) {
+          ms.state.previewPorts = []
+          const p = this.opts.persistence
+          if (p) p.sessions.updateState(id, ms.state, ms.lastTurnAt)
+        }
+      } else if (ms.state.previewPorts?.length) {
+        // Container was preserved across a backend restart. Re-register
+        // Caddy routes so the preview URLs start working again.
+        for (const port of ms.state.previewPorts) {
+          void this.registerPreviewRoute(id, port)
+        }
       }
     }
 
@@ -597,10 +609,23 @@ export class SessionManager {
         if (ev.type === 'preview:available') {
           const pe = ev as Extract<AgentEvent, { type: 'preview:available' }>
           void this.registerPreviewRoute(id, pe.port)
+          // Persist port so it can be replayed after a backend restart.
+          if (!ms.state.previewPorts) ms.state.previewPorts = []
+          if (!ms.state.previewPorts.includes(pe.port)) {
+            ms.state.previewPorts.push(pe.port)
+            const p = this.opts.persistence
+            if (p) p.sessions.updateState(id, ms.state, ms.lastTurnAt)
+          }
         }
         if (ev.type === 'preview:unavailable') {
           const pe = ev as Extract<AgentEvent, { type: 'preview:unavailable' }>
           void this.opts.caddy?.removeRoute(id, pe.port)
+          // Remove from persisted set.
+          if (ms.state.previewPorts?.includes(pe.port)) {
+            ms.state.previewPorts = ms.state.previewPorts.filter((p) => p !== pe.port)
+            const p = this.opts.persistence
+            if (p) p.sessions.updateState(id, ms.state, ms.lastTurnAt)
+          }
         }
       }
       ms.lastTurnAt = Date.now()

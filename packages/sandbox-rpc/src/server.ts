@@ -3,7 +3,7 @@ import { makeAbortProcessHandler } from './handlers/abort-process.js'
 import { makeDeleteFileHandler } from './handlers/delete-file.js'
 import { makeListDirHandler } from './handlers/list-dir.js'
 import { makeMoveFileHandler } from './handlers/move-file.js'
-import { makePtyManager } from './handlers/pty.js'
+import { createPtyStore } from './handlers/pty.js'
 import { makeReadFileHandler } from './handlers/read-file.js'
 import { makeRunCommandHandler } from './handlers/run-command.js'
 import { makeSearchTextHandler } from './handlers/search-text.js'
@@ -23,8 +23,14 @@ export interface ServerOptions {
 }
 
 export function startServer(opts: ServerOptions): { wss: WebSocketServer; close: () => Promise<void> } {
+  // Process-level PTY store: PTYs survive individual WS connections so dev
+  // servers keep running across backend restarts (tsx --watch). A new backend
+  // connection reattaches to the existing PTYs via attachWs().
+  const ptyStore = createPtyStore(opts.workspace)
+
   // Connection-independent handlers. The PTY-dependent ones (start_dev_server,
-  // abort_process) are built per-connection below so they can reach ptyMgr.
+  // abort_process) reference the process-level ptyStore, not a per-connection
+  // object, so they work correctly after a reconnect.
   const staticHandlers: Record<string, Handler> = {
     read_file: makeReadFileHandler(opts.workspace),
     write_file: makeWriteFileHandler(opts.workspace),
@@ -35,17 +41,18 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
     search_text: makeSearchTextHandler(opts.workspace),
   }
 
+  const handlers: Record<string, Handler> = {
+    ...staticHandlers,
+    start_dev_server: makeStartDevServerHandler(ptyStore),
+    abort_process: makeAbortProcessHandler({ closePty: ptyStore.closePty }),
+  }
+
   const wss = new WebSocketServer({ host: opts.host ?? '127.0.0.1', port: opts.port })
 
   wss.on('connection', (ws) => {
-    const ptyMgr = makePtyManager(opts.workspace, ws)
-    // Build per-connection handlers that need access to this connection's PTY
-    // manager (lets us close the PTY when SIGTERM-ing a tracked process).
-    const handlers: Record<string, Handler> = {
-      ...staticHandlers,
-      start_dev_server: makeStartDevServerHandler(ptyMgr),
-      abort_process: makeAbortProcessHandler({ closePty: ptyMgr.closePty }),
-    }
+    // Redirect PTY output to the new socket. Any PTYs that were running while
+    // the WS was disconnected resume streaming immediately.
+    ptyStore.attachWs(ws)
 
     ws.on('message', async (raw) => {
       let parsed: unknown
@@ -58,7 +65,7 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
 
       // PTY channel: messages with `kind: 'pty:*'`
       if (isPtyControl(parsed)) {
-        ptyMgr.handle(parsed)
+        ptyStore.handle(parsed)
         return
       }
 
@@ -94,25 +101,27 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
     })
 
     ws.on('close', () => {
-      ptyMgr.cleanup()
+      // Don't kill PTYs — just detach the socket so output is silently
+      // dropped until the next connection arrives. PTYs are cleaned up in
+      // close() below when the container is actually torn down.
+      ptyStore.detachWs()
     })
   })
 
-  const close = (): Promise<void> =>
-    new Promise((resolveClose, rejectClose) => {
+  const close = (): Promise<void> => {
+    ptyStore.cleanup()
+    return new Promise((resolveClose, rejectClose) => {
       wss.close((err) => (err ? rejectClose(err) : resolveClose()))
     })
+  }
 
   return { wss, close }
 }
 
 // ── start_dev_server handler ──────────────────────────────────────────────────
-// Built per-connection so it can grab a PTY from the same ptyMgr the user's
-// terminal pane uses. The tool wrapper in core subscribes to pty:* events on
-// the same WS connection to detect when the dev server opens a port.
-type PtyMgr = ReturnType<typeof makePtyManager>
+type PtyStore = ReturnType<typeof createPtyStore>
 
-function makeStartDevServerHandler(ptyMgr: PtyMgr): Handler {
+function makeStartDevServerHandler(ptyMgr: PtyStore): Handler {
   return async function startDevServerHandler(input: unknown): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
     if (typeof input !== 'object' || input === null) {
       return { ok: false, error: 'Invalid input: expected object' }

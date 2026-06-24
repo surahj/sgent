@@ -96,14 +96,22 @@ export class SandboxOrchestrator {
     }
   }
 
-  /** Sweep any leaked sgent-managed containers from a prior crashed process. */
-  async cleanupStale(): Promise<number> {
+  /**
+   * Sweep sgent-managed containers from a prior crashed/orphaned process.
+   * Pass `preserveSessionIds` to skip containers whose session still exists
+   * in the DB — this lets containers survive backend restarts (tsx --watch)
+   * so running dev servers don't die every time a backend source file changes.
+   */
+  async cleanupStale(preserveSessionIds?: Set<string>): Promise<number> {
     const containers = await this.docker.listContainers({
       all: true,
       filters: { label: ['sgent.managed=true'] },
     })
     let removed = 0
     for (const info of containers) {
+      // Skip containers for sessions that are still tracked in the DB.
+      const sessionId = info.Labels?.['sgent.session']
+      if (sessionId && preserveSessionIds?.has(sessionId)) continue
       try {
         const c = this.docker.getContainer(info.Id)
         if (info.State === 'running') {
@@ -157,7 +165,58 @@ export class SandboxOrchestrator {
       if (s) return s.ctx
     }
 
+    // Try to reconnect to an existing container (e.g., after a backend restart
+    // that preserved the container because the session was still in the DB).
+    const reconnected = await this.tryReconnectContainer(sessionId)
+    if (reconnected) return reconnected
+
     return this.startSession(sessionId)
+  }
+
+  /**
+   * Try to reconnect to a container that already exists but isn't tracked in
+   * this.sessions (e.g., we restarted the backend but not the container).
+   * Returns null if no live container is found.
+   */
+  private async tryReconnectContainer(sessionId: string): Promise<SandboxContext | null> {
+    try {
+      const container = this.docker.getContainer(`sgent-${sessionId}`)
+      const info = await container.inspect()
+      if (info.State.Status !== 'running') return null
+
+      const portInfo = info.NetworkSettings.Ports['7700/tcp']
+      const portStr = portInfo?.[0]?.HostPort
+      const hostPort = portStr ? parseInt(portStr, 10) : NaN
+      if (!hostPort || Number.isNaN(hostPort)) return null
+
+      const networks = info.NetworkSettings.Networks ?? {}
+      const firstNet = Object.values(networks)[0] as { IPAddress?: string } | undefined
+      const containerIp = firstNet?.IPAddress || info.NetworkSettings.IPAddress || ''
+
+      const previewHostPorts: Record<number, number> = {}
+      const port3000 = info.NetworkSettings.Ports['3000/tcp']?.[0]?.HostPort
+      if (port3000) previewHostPorts[3000] = parseInt(port3000, 10)
+
+      const rpcClient = await this.waitForRpc('127.0.0.1', hostPort)
+      const ac = new AbortController()
+      const ctx: SandboxContext = {
+        type: 'sandbox-rpc',
+        rpcClient,
+        abortSignal: ac.signal,
+        readFileStateCache: createReadFileStateCache(),
+      }
+
+      this.sessions.set(sessionId, { containerId: container.id, hostPort, containerIp, previewHostPorts, ctx })
+
+      if (this.hibernator) {
+        this.hibernator.track(sessionId, container.id)
+      }
+
+      console.log(`[orchestrator] reconnected to existing container for session ${sessionId}`)
+      return ctx
+    } catch {
+      return null
+    }
   }
 
   /** Signal activity for a session — resets the idle hibernation timer. */

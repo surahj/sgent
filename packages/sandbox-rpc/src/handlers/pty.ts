@@ -26,11 +26,21 @@ interface PtyState {
   idleTimer: NodeJS.Timeout
 }
 
-export function makePtyManager(workspace: Workspace, ws: WebSocket) {
+/**
+ * Process-level PTY store. PTYs are keyed by ptyId and survive individual
+ * WS connections — a backend restart (tsx --watch) closes the WS but does
+ * not kill running dev servers. The new connection reattaches by calling
+ * attachWs(); PTY output is silently buffered (dropped per throttle rules)
+ * while no WS is attached.
+ */
+export function createPtyStore(workspace: Workspace) {
   const ptys = new Map<string, PtyState>()
+  // Mutable reference to the current live WS. Updated on each new connection.
+  let currentWs: WebSocket | null = null
 
   function sendEvent(ev: PtyEvent) {
-    if (ws.readyState !== ws.OPEN) return
+    const ws = currentWs
+    if (!ws || ws.readyState !== ws.OPEN) return
     try { ws.send(JSON.stringify(ev)) } catch { /* socket closing */ }
   }
 
@@ -136,6 +146,16 @@ export function makePtyManager(workspace: Workspace, ws: WebSocket) {
   }
 
   return {
+    /** Called on each new WS connection. Switches output to the new socket. */
+    attachWs(ws: WebSocket) {
+      currentWs = ws
+    },
+
+    /** Called when the WS closes. PTYs keep running; output is silently dropped. */
+    detachWs() {
+      currentWs = null
+    },
+
     spawnCommand,
     closePty,
 
@@ -210,10 +230,18 @@ export function makePtyManager(workspace: Workspace, ws: WebSocket) {
       }
     },
 
+    /** Kill all PTYs. Called when the container is actually being torn down. */
     cleanup() {
       for (const [ptyId] of [...ptys]) {
         closePty(ptyId)
       }
     },
   }
+}
+
+/** Convenience alias that creates a store and immediately attaches the given WS. */
+export function makePtyManager(workspace: Workspace, ws: WebSocket) {
+  const store = createPtyStore(workspace)
+  store.attachWs(ws)
+  return store
 }
