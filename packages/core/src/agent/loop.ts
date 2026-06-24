@@ -173,6 +173,9 @@ export async function* agentLoop(
       const reason: TerminalReason = ctx.abortSignal.aborted
         ? { type: 'aborted', reason: 'aborted during model stream' }
         : { type: 'unrecoverable_error', error: err instanceof Error ? err : new Error(String(err)) }
+      if (reason.type === 'unrecoverable_error') {
+        console.error('[agent] unrecoverable error:', reason.error)
+      }
       yield { type: 'terminal', reason }
       return reason
     }

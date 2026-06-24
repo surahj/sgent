@@ -217,6 +217,11 @@ export class SandboxOrchestrator {
 
     try {
       await container.start()
+      // Named Docker volumes mount as root:root, overwriting the Dockerfile's
+      // `chown sandbox:sandbox /workspace`. Fix ownership before the RPC agent
+      // tries to write any files.
+      await container.exec({ Cmd: ['chown', 'sandbox:sandbox', '/workspace'], User: 'root' })
+        .then(exec => new Promise<void>((res, rej) => exec.start({}, (err: Error | null) => err ? rej(err) : res())))
       const info = await container.inspect()
       const portInfo = info.NetworkSettings.Ports['7700/tcp']
       const portStr = portInfo?.[0]?.HostPort

@@ -60,10 +60,10 @@ dev: ## Start backend (:8787) + frontend (:5173)
 	@# can leave the .node binary built for a different MODULE_VERSION than
 	@# the active Node). Auto-rebuild and re-verify before the backend
 	@# tries to load it. Probe from packages/core where the dep is resolvable.
-	@if ! ( cd packages/core && node -e "require('better-sqlite3')" >/dev/null 2>&1 ); then \
+	@if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
 		printf "$(YELLOW)→ better-sqlite3 ABI mismatch — auto-rebuilding for $$(node --version)...$(RESET)\n"; \
 		pnpm rebuild better-sqlite3 >/dev/null 2>&1 || true; \
-		if ! ( cd packages/core && node -e "require('better-sqlite3')" >/dev/null 2>&1 ); then \
+		if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
 			printf "$(YELLOW)Auto-rebuild failed. Run $(CYAN)make rebuild-native$(RESET) manually.$(RESET)\n"; exit 1; \
 		fi; \
 		printf "  $(GREEN)rebuilt for $$(node --version)$(RESET)\n"; \
