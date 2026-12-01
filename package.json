@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm -r build",
-    "rebuild:native": "npm rebuild better-sqlite3"
+    "rebuild:native": "pnpm -r rebuild better-sqlite3"
   },
   "engines": {
     "node": ">=22"
@@ -15,11 +15,5 @@
     "@types/node": "^22.0.0",
     "tsx": "^4.21.0",
     "typescript": "^5.4.0"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "better-sqlite3",
-      "esbuild"
-    ]
   }
 }

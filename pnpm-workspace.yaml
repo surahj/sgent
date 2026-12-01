@@ -1,2 +1,8 @@
 packages:
   - 'packages/*'
+
+# Native packages allowed to run install scripts. pnpm 10 ignores this list
+# in package.json, which silently turns `pnpm rebuild` into a no-op.
+onlyBuiltDependencies:
+  - better-sqlite3
+  - esbuild

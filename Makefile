@@ -62,7 +62,7 @@ dev: ## Start backend (:8787) + frontend (:5173)
 	@# tries to load it. Probe from packages/core where the dep is resolvable.
 	@if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
 		printf "$(YELLOW)→ better-sqlite3 ABI mismatch — auto-rebuilding for $$(node --version)...$(RESET)\n"; \
-		pnpm rebuild better-sqlite3 >/dev/null 2>&1 || true; \
+		pnpm -r rebuild better-sqlite3 >/dev/null 2>&1 || true; \
 		if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
 			printf "$(YELLOW)Auto-rebuild failed. Run $(CYAN)make rebuild-native$(RESET) manually.$(RESET)\n"; exit 1; \
 		fi; \
@@ -132,7 +132,9 @@ logs: ## Tail both server and web logs (Ctrl+C to exit)
 
 rebuild-native: ## Rebuild native addons (better-sqlite3) for the active Node version
 	@printf "$(BOLD)→ Rebuilding native addons...$(RESET)\n"
-	@pnpm rebuild better-sqlite3
+	@# -r: better-sqlite3 belongs to packages/core, not the workspace root —
+	@# a root-level `pnpm rebuild` silently skips it.
+	@pnpm -r rebuild better-sqlite3
 	@printf "  $(GREEN)Done$(RESET)\n"
 
 test: ## Run unit tests across all packages
