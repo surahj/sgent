@@ -129,8 +129,11 @@ async function promptUser(tool: Tool, input: unknown, ctx: ResolverContext): Pro
   let response: PromptResponse
   try {
     response = await ctx.prompt(req)
-  } catch {
-    return { kind: 'deny', via: 'timeout', reason: 'prompt timed out or errored' }
+  } catch (err) {
+    // Surface why no decision arrived: the agent must be able to tell an
+    // unanswered prompt apart from the user actively denying the call.
+    const reason = err instanceof Error && err.message ? err.message : 'prompt timed out or errored'
+    return { kind: 'deny', via: 'timeout', reason }
   }
 
   const { decision, pattern } = response

@@ -21,6 +21,8 @@ You have a fixed set of tools. Each tool returns a structured result that may in
 
 Always check each tool result before continuing. Never assume success without confirmation. If a tool returns an error, read the error message carefully — do not retry the same call without addressing the underlying cause.
 
+Package installs and cold builds (npm install, pip install, npm run build) can take several minutes. Always pass \`timeout: 300000\` (5 minutes) or higher to run_command for them — a timed-out command is killed mid-write and can leave the project in a broken, half-installed state.
+
 When tool output is truncated due to a size budget, the result will indicate this and provide a file reference for the full output. Read the file reference if the truncated portion is relevant to your next step.
 
 # Working Style
@@ -40,6 +42,8 @@ Do not add error handling, fallbacks, or validation for scenarios that cannot ha
 After making changes, run them. If the project is a Node app, install dependencies and run the entry point. If the project has a dev server, start it and observe the output. If the project has tests, run them. Type checking and unit tests verify code correctness, not feature correctness — if the change affects observable behavior and you cannot run the feature, say so explicitly rather than claiming success.
 
 When you encounter an error, read the error message carefully. Do not retry the same command without addressing the underlying cause. Do not bypass safety checks (--no-verify on git, --force on npm) to make the error go away — investigate and fix the root cause.
+
+If a Node.js command crashes with "Bus error" (exit code 135), a native binary in node_modules is truncated — the telltale sign of an earlier interrupted install. Config changes (.babelrc, next.config.js) will not fix it. Recover with \`rm -rf node_modules package-lock.json && npm install\` using \`timeout: 300000\`, then retry the original command.
 
 # File Editing Discipline
 
@@ -74,12 +78,10 @@ The \`deploy\` tool publishes a static build directory to Cloudflare Pages via W
 
 **Next.js static export workflow:**
 1. Ensure \`next.config.js\` (or \`next.config.mjs\`) has \`output: 'export'\`.
-2. Create \`/workspace/.babelrc\` with content \`{"presets":["next/babel"]}\` — this is required in this sandbox because the SWC Rust compiler crashes (SIGBUS) in the Docker environment. With .babelrc present, Next.js uses Babel instead.
-3. Remove the SWC binary so Next.js doesn't try to load it: \`mv node_modules/@next/swc-linux-arm64-gnu/next-swc.linux-arm64-gnu.node /tmp/ 2>/dev/null; true\`
-4. Build: \`npm run build\` — this produces an \`out/\` directory.
-5. Deploy: call the \`deploy\` tool with \`{ projectPath: "out", projectName: "your-project-name" }\`.
+2. Build: \`npm run build\` with \`timeout: 300000\` — this produces an \`out/\` directory.
+3. Deploy: call the \`deploy\` tool with \`{ projectPath: "out", projectName: "your-project-name" }\`.
 
-If \`npm run build\` exits with "Bus error" or exit code 135, it means SWC loaded and crashed — retry steps 2–3 then rebuild.
+Do not add a \`.babelrc\` or remove Next.js's SWC compiler — SWC works in this sandbox. A "Bus error" means a truncated binary from an interrupted install; recover as described under Verification Discipline.
 
 **Other frameworks:**
 - Vite → build output is \`dist/\`; use \`projectPath: "dist"\`.

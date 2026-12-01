@@ -193,6 +193,48 @@ describe('deployTool.call', () => {
     expect(emitted).toHaveLength(1)
   })
 
+  test('auto-creates project when RPC reports not-found as ok:false (real run_command shape)', async () => {
+    // The sandbox RPC handler maps any non-zero exit to { ok: false, error:
+    // "Exit code 1: <stderr>" } — the exitCode branch in the mock above never
+    // happens in production. This pins the auto-create path for that shape.
+    const deployOutput = 'Deployed to: https://real-shape.pages.dev\n'
+    let deployCallCount = 0
+    const rpcClient: SandboxContext['rpcClient'] = {
+      call: async <T>(_tool: string, input: unknown): Promise<ToolResult<T>> => {
+        const cmd = (input as { command?: string }).command ?? ''
+        if (cmd.includes('CLOUDFLARE_API_TOKEN') || cmd.includes('CLOUDFLARE_ACCOUNT_ID')) {
+          return { ok: true, value: { exitCode: 0, stdout: 'x\n', stderr: '', truncated: false } as T }
+        }
+        if (cmd === 'wrangler --version') {
+          return { ok: true, value: { exitCode: 0, stdout: '3.0.0', stderr: '', truncated: false } as T }
+        }
+        if (cmd.includes('pages project create')) {
+          return { ok: true, value: { exitCode: 0, stdout: 'Project created', stderr: '', truncated: false } as T }
+        }
+        if (cmd.includes('pages deploy')) {
+          deployCallCount++
+          if (deployCallCount === 1) {
+            return {
+              ok: false,
+              error:
+                'Exit code 1: ✘ [ERROR] A request to the Cloudflare API (/accounts/abc/pages/projects/real-shape) failed.\n\n' +
+                '  Project not found. The specified project name does not match any of your existing projects. [code: 8000007]',
+            }
+          }
+          return { ok: true, value: { exitCode: 0, stdout: deployOutput, stderr: '', truncated: false } as T }
+        }
+        return { ok: false, error: `unmocked: ${cmd}` }
+      },
+      onPtyEvent: () => () => {},
+      close: () => {},
+    }
+    const ctx = makeCtx({ rpcClient, emitEvent: () => {} })
+    const result = await deployTool.call({ projectPath: 'out', projectName: 'real-shape' }, ctx)
+    expect(result.ok).toBe(true)
+    expect(deployCallCount).toBe(2)
+    expect((result as { value: { url: string } }).value.url).toBe('https://real-shape.pages.dev')
+  })
+
   test('returns error when deploy fails with non-zero exit', async () => {
     const rpcClient = makeMockRpc({
       CLOUDFLARE_API_TOKEN: { ok: true, value: { exitCode: 0, stdout: 'tok\n', stderr: '', truncated: false } },

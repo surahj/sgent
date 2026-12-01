@@ -5,11 +5,14 @@ import type { Workspace } from '../workspace.js'
 export interface RunCommandConfig {
   defaultTimeoutMs: number
   maxOutputBytes: number
+  /** Grace period between SIGTERM and SIGKILL on timeout. */
+  killGraceMs: number
 }
 
 const DEFAULTS: RunCommandConfig = {
-  defaultTimeoutMs: 30_000,
+  defaultTimeoutMs: 120_000,
   maxOutputBytes: 1_048_576, // 1 MB cap to keep the RPC server's memory bounded
+  killGraceMs: 5_000,
 }
 
 export function makeRunCommandHandler(
@@ -33,13 +36,26 @@ export function makeRunCommandHandler(
     return new Promise((resolveResult) => {
       let child: ReturnType<typeof spawn>
       try {
+        // detached: own process group, so timeout signals reach the whole
+        // tree (bash AND whatever it spawned — npm, node, cargo), not just
+        // the wrapping shell.
         child = spawn('bash', ['-c', command], {
           cwd: ws.root,
           stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true,
         })
       } catch (err) {
         resolveResult({ ok: false, error: err instanceof Error ? err.message : String(err) })
         return
+      }
+
+      const killTree = (sig: NodeJS.Signals) => {
+        if (child.pid === undefined) return
+        try {
+          process.kill(-child.pid, sig) // negative pid = process group
+        } catch {
+          child.kill(sig) // group already gone; try the direct child
+        }
       }
 
       let stdoutLen = 0
@@ -70,18 +86,30 @@ export function makeRunCommandHandler(
       child.stderr?.on('data', (d: Buffer) => captureChunk(stderrChunks, 'stderr', d))
 
       let timedOut = false
+      let killTimer: NodeJS.Timeout | undefined
       const timer = setTimeout(() => {
         timedOut = true
-        child.kill('SIGKILL')
+        // SIGTERM first: gives npm/tar/compilers a chance to finish the file
+        // they are writing. An immediate SIGKILL mid-extraction leaves
+        // truncated native binaries that later crash with SIGBUS.
+        killTree('SIGTERM')
+        killTimer = setTimeout(() => killTree('SIGKILL'), cfg.killGraceMs)
       }, timeout)
 
       child.on('close', (code, signal) => {
         clearTimeout(timer)
+        if (killTimer) clearTimeout(killTimer)
         const stdout = Buffer.concat(stdoutChunks).toString('utf8')
         const stderr = Buffer.concat(stderrChunks).toString('utf8')
 
         if (timedOut) {
-          resolveResult({ ok: false, error: `Command timed out after ${timeout}ms` })
+          resolveResult({
+            ok: false,
+            error:
+              `Command timed out after ${timeout}ms and was killed. ` +
+              `If it was installing packages or writing files, the output may be ` +
+              `incomplete — re-run it with a larger timeout before relying on the results.`,
+          })
           return
         }
         if (signal) {
@@ -107,6 +135,7 @@ export function makeRunCommandHandler(
 
       child.on('error', (err) => {
         clearTimeout(timer)
+        if (killTimer) clearTimeout(killTimer)
         resolveResult({ ok: false, error: err.message })
       })
     })

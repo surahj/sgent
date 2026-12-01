@@ -54,6 +54,15 @@ interface ManagedSession {
   ctx: SandboxContext | null
   turn: number
   persistedFrom: number
+  /**
+   * Monotonic ord for persisted message rows. Never resets — hydration order
+   * is `ORDER BY turn, ord`, and a per-batch counter restarting at 0 collides
+   * with rows persisted earlier under the same turn number (e.g. the user
+   * message persisted before runTurn bumps the counter). Colliding keys
+   * hydrate in undefined order, splitting tool_use blocks from their
+   * tool_results and producing API-rejected message histories.
+   */
+  persistOrd: number
   state: SessionState
   // Per-session named-process registry. Tools (start_dev_server, abort_process)
   // read/write this via SandboxContext.processManager; survives turns but is
@@ -164,6 +173,7 @@ export class SessionManager {
       ctx: null,
       turn: 0,
       persistedFrom: 0,
+      persistOrd: 0,
       state,
       processManager: createProcessManager(),
     }
@@ -433,7 +443,7 @@ export class SessionManager {
         } satisfies AgentEvent,
       })
 
-      return new Promise<PromptResponse>((resolve) => {
+      return new Promise<PromptResponse>((resolve, reject) => {
         const timeoutMs = 300_000 // 5 minutes
         const signal = ms.core.abortController.signal
 
@@ -449,7 +459,11 @@ export class SessionManager {
             type: 'agent',
             event: { type: 'permission:timeout', promptId: req.promptId } satisfies AgentEvent,
           })
-          finish({ decision: 'deny' })
+          clearTimeout(timer)
+          // Reject so the resolver reports via:'timeout' — resolving with
+          // decision:'deny' would surface as "user denied", which misleads
+          // the agent into thinking the user actively refused.
+          reject(new Error('session was aborted while the permission prompt was pending'))
         }
 
         const timer = setTimeout(() => {
@@ -459,7 +473,7 @@ export class SessionManager {
             type: 'agent',
             event: { type: 'permission:timeout', promptId: req.promptId } satisfies AgentEvent,
           })
-          resolve({ decision: 'deny' })
+          reject(new Error('the permission prompt got no response within 5 minutes (the user did not deny it)'))
         }, timeoutMs)
 
         if (signal.aborted) {
@@ -550,6 +564,7 @@ export class SessionManager {
       ctx: null,
       turn: p.messages.maxPosition(id).turn,
       persistedFrom: messages.length,
+      persistOrd: p.messages.maxPosition(id).ord + 1,
       state: row.state,
       processManager: createProcessManager(),
     }
@@ -564,17 +579,15 @@ export class SessionManager {
     const tail = ms.core.messages.slice(ms.persistedFrom)
     if (tail.length === 0) return
     p.db.transaction(() => {
-      let ord = 0
       for (const msg of tail) {
         const role = roleForPersist(msg.role, msg.content)
         p.messages.append({
           sessionId: id,
           turn: ms.turn,
-          ord,
+          ord: ms.persistOrd++,
           role,
           content: msg.content,
         })
-        ord++
       }
     })
     ms.persistedFrom = ms.core.messages.length

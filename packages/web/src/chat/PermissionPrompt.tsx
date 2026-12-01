@@ -2,8 +2,14 @@ import { useState } from 'react'
 import { useStore } from '../store/index.js'
 import type { PermissionDecision } from '../lib/types.js'
 
+// Rule patterns match against the tool INPUT (command string, file path,
+// or JSON-serialized input for other tools) — never against the tool name.
+// For tools without a natural subject, return '' so no pattern is persisted
+// and the rule matches any input of that tool. Returning the tool name here
+// would create a rule that never matches (the input JSON does not contain
+// the tool name), silently re-prompting on every call.
 function defaultPattern(tool: string, input: unknown): string {
-  if (typeof input !== 'object' || input === null) return tool
+  if (typeof input !== 'object' || input === null) return ''
   const obj = input as Record<string, unknown>
   if (tool === 'run_command') {
     const cmd = String(obj['command'] ?? '')
@@ -11,9 +17,9 @@ function defaultPattern(tool: string, input: unknown): string {
     return first ? `${first} *` : cmd
   }
   if (tool === 'write_file' || tool === 'edit_file') {
-    return String(obj['path'] ?? obj['file_path'] ?? tool)
+    return String(obj['path'] ?? obj['file_path'] ?? '')
   }
-  return tool
+  return ''
 }
 
 export function PermissionPrompt() {
@@ -26,7 +32,10 @@ export function PermissionPrompt() {
   const effectivePattern = pattern || defaultPattern(tool, input)
 
   function decide(decision: PermissionDecision) {
-    decidePermission(decision, decision !== 'once' ? effectivePattern : undefined)
+    // Empty pattern → omit it entirely; the persisted rule then matches any
+    // input for this tool.
+    const p = decision !== 'once' && effectivePattern ? effectivePattern : undefined
+    decidePermission(decision, p)
     setPattern('')
   }
 
@@ -48,6 +57,7 @@ export function PermissionPrompt() {
         <input
           value={pattern || effectivePattern}
           onChange={e => setPattern(e.target.value)}
+          placeholder="(any input)"
           className="flex-1 text-xs bg-neutral-800 border border-neutral-700 rounded px-2 py-1 text-neutral-200 font-mono focus:outline-none focus:border-blue-500"
         />
       </div>

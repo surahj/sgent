@@ -3,6 +3,7 @@ import type { SandboxContext, Tool } from '../types.js'
 import type { RunCommandResult } from './sandbox/run-command.js'
 
 const CF_PROJECT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/
+const PROJECT_NOT_FOUND_RE = /project.*(not found|does not exist)|no pages project/i
 
 export function validateProjectName(name: string): { ok: true } | { ok: false; error: string } {
   if (!CF_PROJECT_NAME_RE.test(name)) {
@@ -143,14 +144,24 @@ async function runWranglerDeploy(ctx: SandboxContext, input: Input): Promise<Dep
     timeout: 120_000,
   })
 
-  if (!result.ok) return { ok: false, error: result.error ?? 'Wrangler RPC call failed' }
+  if (!result.ok) {
+    // Non-zero exits surface here as ok:false with the stderr embedded in
+    // the error string — the not-found detection must run on this path or
+    // the auto-create fallback never triggers.
+    const errText = result.error ?? 'Wrangler RPC call failed'
+    if (PROJECT_NOT_FOUND_RE.test(errText)) {
+      return { ok: false, error: `Project "${input.projectName}" not found`, needsCreate: true }
+    }
+    return { ok: false, error: errText.slice(0, 500) }
+  }
 
   const { exitCode, stdout = '', stderr = '' } = result.value ?? {}
   const combined = `${stdout}\n${stderr}`
 
   if (exitCode !== 0) {
-    const isNotFound = /project.*(not found|does not exist)|no pages project/i.test(combined)
-    if (isNotFound) return { ok: false, error: `Project "${input.projectName}" not found`, needsCreate: true }
+    if (PROJECT_NOT_FOUND_RE.test(combined)) {
+      return { ok: false, error: `Project "${input.projectName}" not found`, needsCreate: true }
+    }
     return { ok: false, error: combined.trim().slice(0, 500) || 'Wrangler deploy failed (non-zero exit)' }
   }
 

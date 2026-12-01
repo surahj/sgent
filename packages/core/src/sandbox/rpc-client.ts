@@ -7,6 +7,11 @@ export type { PtyControl, PtyEvent }
 
 const CONNECT_TIMEOUT_MS = 5_000
 const CALL_TIMEOUT_MS = 30_000
+// When the tool input carries its own timeout (run_command, deploy), the
+// client must outlive the sandbox-side timer or it abandons calls the
+// sandbox is still executing — the caller then retries against a process
+// that is still running (e.g. two npm installs racing in node_modules).
+const CALL_TIMEOUT_GRACE_MS = 10_000
 
 interface PendingCall {
   resolve: (r: ToolResult<unknown>) => void
@@ -94,11 +99,16 @@ export class SandboxRpcClientImpl implements SandboxRpcClient {
   async call<T>(tool: string, input: unknown): Promise<ToolResult<T>> {
     if (this.closed) return { ok: false, error: 'RPC client closed' }
     const id = randomUUID()
+    const inputTimeout = (input as Record<string, unknown> | null)?.['timeout']
+    const callTimeout =
+      typeof inputTimeout === 'number' && inputTimeout > 0
+        ? inputTimeout + CALL_TIMEOUT_GRACE_MS
+        : CALL_TIMEOUT_MS
     return new Promise((resolveCall) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         resolveCall({ ok: false, error: `Tool call timed out: ${tool}` })
-      }, CALL_TIMEOUT_MS)
+      }, callTimeout)
       this.pending.set(id, {
         resolve: resolveCall as (r: ToolResult<unknown>) => void,
         timer,
