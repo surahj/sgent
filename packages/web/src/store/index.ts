@@ -99,7 +99,7 @@ interface PreviewSlice {
   }
   centerTab: CenterTab
   setCenterTab: (tab: CenterTab) => void
-  onPreviewAvailable: (port: number) => void
+  onPreviewAvailable: (port: number, url: string) => void
   onPreviewUnavailable: (port: number, reason: 'crashed' | 'stopped' | 'restored') => void
   setPreviewStatus: (status: PreviewStatus) => void
   resetPreview: () => void
@@ -242,7 +242,7 @@ export const useStore = create<Store>((set, get) => ({
       }
       if (event.type === 'preview:available') {
         const e = event as Extract<AgentEvent, { type: 'preview:available' }>
-        get().onPreviewAvailable(e.port)
+        get().onPreviewAvailable(e.port, e.url)
       }
       if (event.type === 'preview:unavailable') {
         const e = event as Extract<AgentEvent, { type: 'preview:unavailable' }>
@@ -584,11 +584,10 @@ export const useStore = create<Store>((set, get) => ({
     }))
   },
 
-  onPreviewAvailable(port) {
-    const sid = get().current?.id
-    if (!sid) return
-    // Same-origin URL via the Vite proxy → Caddy → container:port
-    const url = `/preview/${sid}/${port}/`
+  onPreviewAvailable(port, url) {
+    if (!get().current?.id) return
+    // The server builds the URL: each preview has its own origin
+    // (<sid>-<port>.preview.localhost), served by Caddy → container:port.
     set((st) => ({
       preview: {
         url,

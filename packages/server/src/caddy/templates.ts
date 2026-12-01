@@ -3,6 +3,8 @@
 // disk, because hot-reloading routes by ID is dramatically simpler than
 // parsing-and-rewriting Caddyfile text.
 
+import { previewHostname } from '@sgent/core'
+
 export const CADDY_ADMIN_PORT = 2019
 export const CADDY_HTTP_PORT = 8080
 export const CADDY_SERVER_NAME = 'sgent_previews'
@@ -26,6 +28,9 @@ export function baseConfig(): Record<string, unknown> {
           [CADDY_SERVER_NAME]: {
             listen: [`:${CADDY_HTTP_PORT}`],
             routes: [],
+            // Preview routes match on hostnames, which would otherwise make
+            // Caddy provision certificates and serve TLS on this plain-HTTP port.
+            automatic_https: { disable: true },
           },
         },
       },
@@ -35,8 +40,8 @@ export function baseConfig(): Record<string, unknown> {
 
 export interface PreviewRouteInput {
   sessionId: string
-  // Port the dev server bound to INSIDE the container. Used in the route
-  // path the iframe loads (so the user sees /preview/<sid>/3000/).
+  // Port the dev server bound to INSIDE the container. Part of the preview's
+  // hostname (<sid>-3000.preview.localhost) and legacy path.
   port: number
   // Hostname Caddy actually dials. On macOS this is `127.0.0.1` (the host
   // port mapping); on Linux it may be the container bridge IP.
@@ -48,12 +53,17 @@ export interface PreviewRouteInput {
 }
 
 /**
- * Build a Caddy route entry for `/preview/<sessionId>/<port>/*`.
+ * Build the Caddy route for one preview. Matches the preview's own hostname
  *
- *   /preview/abc/3000/static/x.js  →  http://<upstreamHost>:<upstreamPort or port>/static/x.js
+ *   <sid>-3000.preview.localhost/_next/x.js  →  http://<upstreamHost>:<dialPort>/_next/x.js
  *
- * The `@id` field is how we DELETE the route later — admin API exposes
- * `/id/<id>` to address any object by its @id.
+ * and, as a fallback for links created before subdomain routing, the legacy
+ * path prefix (stripped before proxying):
+ *
+ *   /preview/<sid>/3000/static/x.js  →  http://<upstreamHost>:<dialPort>/static/x.js
+ *
+ * Matcher sets in `match` are ORed. The `@id` field is how we DELETE the route
+ * later — the admin API addresses any object at `/id/<id>`.
  */
 export function previewRoute(input: PreviewRouteInput): Record<string, unknown> {
   const { sessionId, port, upstreamHost } = input
@@ -61,10 +71,10 @@ export function previewRoute(input: PreviewRouteInput): Record<string, unknown> 
   const prefix = `/preview/${sessionId}/${port}`
   return {
     '@id': routeId(sessionId, port),
-    match: [{ path: [`${prefix}/*`, prefix] }],
+    match: [{ host: [previewHostname(sessionId, port)] }, { path: [`${prefix}/*`, prefix] }],
     handle: [
-      // Strip the /preview/<sid>/<port> prefix so the upstream sees the URI
-      // it expects (root-relative paths like `/static/x.js`).
+      // No-op for subdomain requests; for legacy path requests, strip the
+      // prefix so the upstream sees the URI it expects.
       {
         handler: 'rewrite',
         strip_path_prefix: prefix,

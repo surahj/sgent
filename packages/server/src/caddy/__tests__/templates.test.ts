@@ -34,9 +34,23 @@ describe('baseConfig', () => {
     expect(server.listen).toEqual([`:${CADDY_HTTP_PORT}`])
     expect(server.routes).toEqual([])
   })
+
+  it('disables automatic HTTPS so host-matched routes stay plain HTTP', () => {
+    const cfg = baseConfig() as {
+      apps: { http: { servers: Record<string, { automatic_https?: { disable?: boolean } }> } }
+    }
+    expect(cfg.apps.http.servers[CADDY_SERVER_NAME]?.automatic_https?.disable).toBe(true)
+  })
 })
 
 describe('previewRoute', () => {
+  it("matches the preview's own hostname", () => {
+    const r = previewRoute({ sessionId: 's1', port: 3000, upstreamHost: 'x' }) as {
+      match: Array<{ host?: string[] }>
+    }
+    expect(r.match.some((m) => m.host?.includes('s1-3000.preview.localhost'))).toBe(true)
+  })
+
   it('attaches an @id for delete-by-id lookups', () => {
     const r = previewRoute({ sessionId: 's1', port: 3000, upstreamHost: '172.17.0.2' }) as {
       '@id': string
@@ -44,12 +58,13 @@ describe('previewRoute', () => {
     expect(r['@id']).toBe('sgent_preview__s1__3000')
   })
 
-  it('matches both the bare prefix and prefix/*', () => {
+  it('still matches the legacy path prefix (bare and prefix/*)', () => {
     const r = previewRoute({ sessionId: 's1', port: 3000, upstreamHost: 'x' }) as {
-      match: Array<{ path: string[] }>
+      match: Array<{ path?: string[] }>
     }
-    expect(r.match[0]!.path).toContain('/preview/s1/3000')
-    expect(r.match[0]!.path).toContain('/preview/s1/3000/*')
+    const paths = r.match.flatMap((m) => m.path ?? [])
+    expect(paths).toContain('/preview/s1/3000')
+    expect(paths).toContain('/preview/s1/3000/*')
   })
 
   it('strips the /preview/<sid>/<port> prefix before proxying', () => {

@@ -111,7 +111,7 @@ describe('start_dev_server tool', () => {
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.value?.port).toBe(3000)
-      expect(result.value?.url).toBe('/preview/sess-1/3000/')
+      expect(result.value?.url).toBe('http://sess-1-3000.preview.localhost:8080/')
     }
     expect(pm.get('web')?.status).toBe('running')
     expect(emittedEvents).toHaveLength(1)

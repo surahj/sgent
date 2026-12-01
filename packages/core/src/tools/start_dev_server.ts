@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { previewUrl } from '../preview-url.js'
 import type { SandboxContext, Tool } from '../types.js'
 
 const PORT_PATTERNS: RegExp[] = [
@@ -86,7 +87,7 @@ export const startDevServerTool: Tool<Input, Output> = {
 }
 
 function buildPreviewUrl(sessionId: string | undefined, port: number): string {
-  return sessionId ? `/preview/${sessionId}/${port}/` : `http://localhost:${port}/`
+  return sessionId ? previewUrl(sessionId, port) : `http://localhost:${port}/`
 }
 
 export function detectPortFromLine(line: string): number | undefined {

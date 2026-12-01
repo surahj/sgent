@@ -46,7 +46,7 @@ Current state: **PRD only** (`sgent-prd.md`). No code exists yet. Development fo
 
 **Sandbox RPC Agent** — a small Node.js/Go binary baked into the sandbox image. Exposes a WebSocket server on a loopback port. Accepts tool-call RPCs and executes them inside the container. The Sgent backend never does filesystem I/O on the host directly — all sandbox I/O goes through this RPC.
 
-**Reverse Proxy (Caddy)** — handles TLS termination, preview URL routing (`/preview/<session>/<port>/`), and static frontend assets.
+**Reverse Proxy (Caddy)** — handles TLS termination, preview URL routing (one host per preview: `<session>-<port>.preview.localhost`), and static frontend assets.
 
 ### Data flow (one user turn)
 
@@ -138,8 +138,8 @@ Containers run as non-root, with dropped Linux capabilities, no host path mounts
 ## Key Locked Decisions (do not re-litigate)
 
 - **API key storage (v1):** env var only (`ANTHROPIC_API_KEY` in `.env`). No UI paste field, no SQLite storage.
-- **Preview routing:** path-based by default (`/preview/<session>/<port>/`). Subdomain mode documented for self-hosters with wildcard DNS.
-- **Caddy in dev:** requires `caddy` on PATH (`brew install caddy` on macOS). Sgent spawns Caddy as a child process at startup; admin API on `127.0.0.1:2019`, HTTP listener on `:8080`. Vite proxies `/preview/*` → `:8080` so previews are same-origin. If Caddy is absent, the rest of the app runs fine and preview URLs are silently disabled. Override the binary with `SGENT_CADDY_BIN`; set `SGENT_CADDY_EXTERNAL=1` in Docker Compose to adopt a sidecar instance instead of spawning.
+- **Preview routing:** subdomain per preview — `http://<session>-<port>.preview.localhost:8080/` (changed from path-based on 2026-12-01: `/preview/<session>/<port>/` can't serve frameworks with root-relative assets such as Next.js `/_next/*`). Set by `SGENT_PREVIEW_BASE_URL`; hosted installs need wildcard DNS. Caddy routes also still match the legacy path, so old links keep working. Previews run on their own origin, isolated from sgent's cookies and storage.
+- **Caddy in dev:** requires `caddy` on PATH (`brew install caddy` on macOS). Sgent spawns Caddy as a child process at startup; admin API on `127.0.0.1:2019`, HTTP listener on `:8080`. The backend stops its Caddy on SIGTERM/SIGINT and, at boot, stops leftover sgent Caddy instances (Caddy uses SO_REUSEPORT, so orphans silently share the ports). Vite still proxies the legacy `/preview/*` → `:8080`. If Caddy is absent, the rest of the app runs fine and preview URLs are silently disabled. Override the binary with `SGENT_CADDY_BIN`; set `SGENT_CADDY_EXTERNAL=1` in Docker Compose to adopt a sidecar instance instead of spawning.
 - **Sandbox base image:** `ghcr.io/[org]/sgent-sandbox:latest` — Ubuntu 24.04 + Node 22 + Python 3.12 + build tools + RPC agent. Target < 800 MB. Override via `SGENT_SANDBOX_IMAGE`.
 - **Edit conflicts:** last-write-wins + toast notification to the user.
 - **Sandbox hibernation:** auto-hibernate after 10 min idle; snapshot `/workspace`, kill container, restore on next message (target < 3s restore).
