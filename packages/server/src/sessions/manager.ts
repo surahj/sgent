@@ -248,6 +248,14 @@ export class SessionManager {
    * container's bridge IP if no mapping was set up (Linux-only path,
    * matches the v0.4 plan).
    */
+  /** Persist which ports have live previews, so routes can be replayed after a backend restart. */
+  private setPreviewPort(id: string, ms: ManagedSession, port: number, live: boolean): void {
+    const ports = ms.state.previewPorts ?? []
+    if (ports.includes(port) === live) return
+    ms.state.previewPorts = live ? [...ports, port] : ports.filter((p) => p !== port)
+    this.opts.persistence?.sessions.updateState(id, ms.state, ms.lastTurnAt)
+  }
+
   private async registerPreviewRoute(sessionId: string, port: number): Promise<void> {
     const caddy = this.opts.caddy
     if (!caddy) return
@@ -347,12 +355,17 @@ export class SessionManager {
       // ability to fan events out mid-turn (preview:available).
       ms.ctx.sessionId = id
       ms.ctx.processManager = ms.processManager
+      // Preview events arrive only here, never through the agent loop's
+      // event stream — tools emit them directly, also between turns when a
+      // crashed dev server is restarted.
       ms.ctx.emitEvent = (event) => {
         this.opts.fanout.publish(id, { type: 'agent', event })
         if (event.type === 'preview:available') {
           void this.registerPreviewRoute(id, event.port)
+          this.setPreviewPort(id, ms, event.port, true)
         } else if (event.type === 'preview:unavailable') {
           void this.opts.caddy?.removeRoute(id, event.port)
+          this.setPreviewPort(id, ms, event.port, false)
         }
       }
       // If we just restored from hibernate, every named process the old
@@ -617,27 +630,6 @@ export class SessionManager {
               const val = JSON.parse(toolEv.result.value as string) as { path?: string }
               if (val?.path) fanout.publish(id, { type: 'file:changed', path: val.path, mtime: Date.now() })
             } catch { /* non-JSON result, ignore */ }
-          }
-        }
-        if (ev.type === 'preview:available') {
-          const pe = ev as Extract<AgentEvent, { type: 'preview:available' }>
-          void this.registerPreviewRoute(id, pe.port)
-          // Persist port so it can be replayed after a backend restart.
-          if (!ms.state.previewPorts) ms.state.previewPorts = []
-          if (!ms.state.previewPorts.includes(pe.port)) {
-            ms.state.previewPorts.push(pe.port)
-            const p = this.opts.persistence
-            if (p) p.sessions.updateState(id, ms.state, ms.lastTurnAt)
-          }
-        }
-        if (ev.type === 'preview:unavailable') {
-          const pe = ev as Extract<AgentEvent, { type: 'preview:unavailable' }>
-          void this.opts.caddy?.removeRoute(id, pe.port)
-          // Remove from persisted set.
-          if (ms.state.previewPorts?.includes(pe.port)) {
-            ms.state.previewPorts = ms.state.previewPorts.filter((p) => p !== pe.port)
-            const p = this.opts.persistence
-            if (p) p.sessions.updateState(id, ms.state, ms.lastTurnAt)
           }
         }
       }
