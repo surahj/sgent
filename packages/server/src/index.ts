@@ -1,5 +1,6 @@
 import { createServer } from 'node:http'
 import { mkdir } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { getRequestListener } from '@hono/node-server'
 import {
   createProvider,
@@ -13,6 +14,8 @@ import { CaddyManager } from './caddy/manager.js'
 import { SessionManager } from './sessions/manager.js'
 import { SessionFanout } from './ws/fanout.js'
 import { attachWsServer } from './ws/server.js'
+
+let stopCaddy: (() => Promise<void>) | null = null
 
 export async function start(): Promise<{ close: () => Promise<void>; port: number }> {
   const port = parseInt(process.env['PORT'] ?? '8787', 10)
@@ -45,6 +48,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
     // rest of the server output.
     logStream: process.stderr,
   })
+  stopCaddy = () => caddy.shutdown()
   const manager = new SessionManager({
     fanout,
     orchestrator,
@@ -142,7 +146,10 @@ const shutdown = (): void => {
   if (shuttingDown) return
   shuttingDown = true
   console.log('\nshutting down...')
-  process.exit(0)
+  // Caddy is a child process and outlives us unless stopped explicitly (every
+  // `--watch` restart used to leak one). Only Caddy: session containers are
+  // meant to survive restarts.
+  void Promise.race([stopCaddy?.(), sleep(3000)]).finally(() => process.exit(0))
 }
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)

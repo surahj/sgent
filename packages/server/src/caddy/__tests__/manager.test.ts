@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { CaddyManager } from '../manager.js'
+import { CaddyManager, stopOrphanedCaddy } from '../manager.js'
 
 // ── Fetch mock helpers ────────────────────────────────────────────────────────
 
@@ -155,5 +155,38 @@ describe('CaddyManager (externalCaddy mode)', () => {
       const s = new CaddyManager({ externalCaddy: true }).getStatus()
       expect(s.kind).toBe('down')
     })
+  })
+})
+
+describe('stopOrphanedCaddy', () => {
+  afterEach(() => restoreFetch())
+
+  const stopCalls = () => captured.filter((r) => r.method === 'POST' && r.url.endsWith('/stop'))
+
+  it('stops every leftover sgent Caddy until the admin port goes quiet', async () => {
+    let alive = 2
+    installFetch((req) => {
+      if (req.method === 'POST') {
+        alive--
+        return ok()
+      }
+      if (alive === 0) throw new TypeError('fetch failed') // connection refused
+      return ok({ listen: [':8080'], routes: [] })
+    })
+    expect(await stopOrphanedCaddy()).toBe(2)
+    expect(stopCalls()).toHaveLength(2)
+  })
+
+  it("leaves a Caddy alone when it doesn't carry sgent's server", async () => {
+    installFetch(() => ok('null'))
+    expect(await stopOrphanedCaddy()).toBe(0)
+    expect(stopCalls()).toHaveLength(0)
+  })
+
+  it('is a no-op when nothing listens on the admin port', async () => {
+    installFetch(() => {
+      throw new TypeError('fetch failed')
+    })
+    expect(await stopOrphanedCaddy()).toBe(0)
   })
 })

@@ -19,6 +19,42 @@ const READY_POLL_INTERVAL_MS = 250
 // the auto-derived origins for `admin.listen = 127.0.0.1:2019`.
 const ADMIN_HEADERS = { Origin: `http://127.0.0.1:${CADDY_ADMIN_PORT}` } as const
 
+/**
+ * Stop Caddy instances an earlier backend spawned but never shut down (killed
+ * with SIGKILL, crashed). Caddy listens with SO_REUSEPORT, so a leftover
+ * instance silently shares :8080 and :2019 with a fresh one and takes a random
+ * share of requests — answering preview requests without the new routes.
+ * Only instances carrying sgent's server config are stopped; any other Caddy
+ * on the admin port belongs to someone else and is left alone.
+ */
+export async function stopOrphanedCaddy(): Promise<number> {
+  let stopped = 0
+  for (let i = 0; i < 20; i++) {
+    let config: string
+    try {
+      const res = await fetch(`${ADMIN_URL}/config/apps/http/servers/${CADDY_SERVER_NAME}`, {
+        headers: ADMIN_HEADERS,
+        signal: AbortSignal.timeout(1000),
+      })
+      config = res.ok ? (await res.text()).trim() : 'null'
+    } catch {
+      return stopped // nothing listening on the admin port
+    }
+    if (config === 'null') {
+      console.warn(`[caddy] another Caddy (not sgent's) is using ${ADMIN_URL}; previews may not work`)
+      return stopped
+    }
+    await fetch(`${ADMIN_URL}/stop`, {
+      method: 'POST',
+      headers: ADMIN_HEADERS,
+      signal: AbortSignal.timeout(2000),
+    }).catch(() => undefined)
+    stopped++
+    await sleep(200)
+  }
+  return stopped
+}
+
 export interface CaddyManagerOptions {
   // Caddy binary on PATH. Override with SGENT_CADDY_BIN if installed elsewhere.
   binary?: string
@@ -84,6 +120,8 @@ export class CaddyManager {
 
     const binary = this.opts.binary ?? process.env['SGENT_CADDY_BIN'] ?? 'caddy'
     this.status = { kind: 'starting' }
+    const orphans = await stopOrphanedCaddy()
+    if (orphans > 0) console.log(`[caddy] stopped ${orphans} leftover instance(s) from an earlier run`)
     let child: ChildProcess
     try {
       // JSON is Caddy's native config format — no --adapter needed (and passing
