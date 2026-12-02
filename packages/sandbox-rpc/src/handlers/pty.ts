@@ -11,6 +11,10 @@ const pty = require('node-pty') as typeof NodePtyTypes
 
 const MAX_BYTES_PER_SEC = 1_000_000   // 1 MB/s
 const MAX_BUFFER_BYTES = 4_000_000    // 4 MB
+// Interactive terminals only. Dev servers (spawnCommand) are exempt: a quiet
+// server, e.g. `python3 -m http.server` with no traffic, prints nothing for
+// minutes and must not be killed for it. They end via abort_process or
+// container teardown.
 const IDLE_TIMEOUT_MS = 5 * 60_000    // 5 minutes
 
 interface ThrottleState {
@@ -23,7 +27,8 @@ interface ThrottleState {
 interface PtyState {
   term: NodePtyTypes.IPty
   throttle: ThrottleState
-  idleTimer: NodeJS.Timeout
+  // null = no idle timeout (dev servers).
+  idleTimer: NodeJS.Timeout | null
 }
 
 /**
@@ -73,6 +78,7 @@ export function createPtyStore(workspace: Workspace) {
   }
 
   function resetIdle(ptyId: string, state: PtyState) {
+    if (state.idleTimer === null) return
     clearTimeout(state.idleTimer)
     state.idleTimer = setTimeout(() => closePty(ptyId), IDLE_TIMEOUT_MS)
   }
@@ -80,7 +86,7 @@ export function createPtyStore(workspace: Workspace) {
   function closePty(ptyId: string) {
     const state = ptys.get(ptyId)
     if (!state) return
-    clearTimeout(state.idleTimer)
+    if (state.idleTimer) clearTimeout(state.idleTimer)
     ptys.delete(ptyId)
     try { state.term.kill() } catch { /* already gone */ }
   }
@@ -114,7 +120,7 @@ export function createPtyStore(workspace: Workspace) {
       const state: PtyState = {
         term,
         throttle: { bytesSent: 0, windowStart: Date.now(), buffer: '', dropped: false },
-        idleTimer: setTimeout(() => closePty(args.ptyId), IDLE_TIMEOUT_MS),
+        idleTimer: null,
       }
       ptys.set(args.ptyId, state)
 
@@ -133,7 +139,7 @@ export function createPtyStore(workspace: Workspace) {
         const s = ptys.get(args.ptyId)
         if (s) {
           flushBuffer(args.ptyId, s)
-          clearTimeout(s.idleTimer)
+          if (s.idleTimer) clearTimeout(s.idleTimer)
           ptys.delete(args.ptyId)
         }
         sendEvent({ kind: 'pty:exit', ptyId: args.ptyId, exitCode: exitCode ?? null, signal: signal ?? null })
@@ -193,7 +199,7 @@ export function createPtyStore(workspace: Workspace) {
               const s = ptys.get(msg.ptyId)
               if (s) {
                 flushBuffer(msg.ptyId, s)
-                clearTimeout(s.idleTimer)
+                if (s.idleTimer) clearTimeout(s.idleTimer)
                 ptys.delete(msg.ptyId)
               }
               sendEvent({ kind: 'pty:exit', ptyId: msg.ptyId, exitCode: exitCode ?? null, signal: signal ?? null })

@@ -163,6 +163,79 @@ describe('start_dev_server tool', () => {
     expect(pm.get('server')?.status).toBe('crashed')
   })
 
+  // Crash handler: the server dies after its port was announced. Each exit
+  // restarts it; once restarts stop (cap reached, or the restart RPC fails)
+  // the preview must be withdrawn, or Caddy and the UI keep a dead URL.
+  function crashingRpc(startOk: (n: number) => boolean) {
+    const handlers = new Set<PtyHandler>()
+    let starts = 0
+    return {
+      starts: () => starts,
+      exit: (ptyId: string) => {
+        for (const h of [...handlers]) h({ kind: 'pty:exit', ptyId, exitCode: 1, signal: null })
+      },
+      rpc: {
+        call: async () => {
+          starts++
+          return startOk(starts)
+            ? { ok: true, value: { ptyId: `pty${starts}`, pid: starts } }
+            : { ok: false, error: 'spawn failed' }
+        },
+        onPtyEvent: (cb: PtyHandler) => (handlers.add(cb), () => handlers.delete(cb)),
+        close: () => {},
+      },
+    }
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0))
+  const unavailable = (evs: unknown[]) =>
+    evs.filter((e) => (e as { type: string }).type === 'preview:unavailable') as Array<{ port: number; reason: string }>
+
+  it('emits preview:unavailable(crashed) once restarts are exhausted', async () => {
+    const pm = createProcessManager()
+    const events: unknown[] = []
+    const r = crashingRpc(() => true)
+    const result = await startDevServerTool.call(
+      { name: 'web', command: 'python3 -m http.server 3000', port: 3000 },
+      makeCtx({ rpcClient: r.rpc, processManager: pm, sessionId: 's', emitEvent: (e) => events.push(e) }),
+    )
+    expect(result.ok).toBe(true)
+    // MAX_CRASH_RESTARTS = 3 crashes: the third exit gives up.
+    for (let i = 1; i <= 3; i++) {
+      r.exit(`pty${i}`)
+      await flush()
+    }
+    expect(r.starts()).toBe(3) // initial + 2 restarts
+    expect(unavailable(events)).toEqual([{ type: 'preview:unavailable', sessionId: 's', port: 3000, reason: 'crashed' } as never])
+    expect(pm.get('web')?.status).toBe('crashed')
+  })
+
+  it('emits preview:unavailable(crashed) when the restart RPC fails', async () => {
+    const pm = createProcessManager()
+    const events: unknown[] = []
+    const r = crashingRpc((n) => n === 1)
+    await startDevServerTool.call(
+      { name: 'web', command: 'npm run dev', port: 3000 },
+      makeCtx({ rpcClient: r.rpc, processManager: pm, sessionId: 's', emitEvent: (e) => events.push(e) }),
+    )
+    r.exit('pty1')
+    await flush()
+    expect(unavailable(events).map((e) => [e.port, e.reason])).toEqual([[3000, 'crashed']])
+  })
+
+  it('does not withdraw the preview while restarts succeed', async () => {
+    const pm = createProcessManager()
+    const events: unknown[] = []
+    const r = crashingRpc(() => true)
+    await startDevServerTool.call(
+      { name: 'web', command: 'npm run dev', port: 3000 },
+      makeCtx({ rpcClient: r.rpc, processManager: pm, sessionId: 's', emitEvent: (e) => events.push(e) }),
+    )
+    r.exit('pty1')
+    await flush()
+    expect(unavailable(events)).toHaveLength(0)
+    expect(pm.get('web')?.status).toBe('running')
+  })
+
   it('returns error when RPC start_dev_server call fails', async () => {
     const pm = createProcessManager()
     const rpc = makeMockRpc({})  // no startResult → returns error

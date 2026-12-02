@@ -35,6 +35,12 @@ export type ModelEvent =
 
 // ─── Agent Events ─────────────────────────────────────────────────────────────
 
+/**
+ * Why a preview went away. `restored`/`hibernated`: the container was
+ * replaced, so the old URL is dead until a dev server is started again.
+ */
+export type PreviewUnavailableReason = 'crashed' | 'stopped' | 'restored' | 'hibernated'
+
 export type AgentEvent =
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_call_start'; id: string; name: string }
@@ -46,7 +52,7 @@ export type AgentEvent =
   | { type: 'permission:resolved'; promptId: string; decision: 'allow' | 'deny'; via: 'hook' | 'rule' | 'tool' | 'mode' | 'prompt' | 'timeout'; ruleId?: string }
   | { type: 'permission:timeout'; promptId: string }
   | { type: 'preview:available'; sessionId: string; port: number; url: string }
-  | { type: 'preview:unavailable'; sessionId: string; port: number; reason: 'crashed' | 'stopped' | 'restored' }
+  | { type: 'preview:unavailable'; sessionId: string; port: number; reason: PreviewUnavailableReason }
   | { type: 'deploy:done'; url: string; projectName: string }
   | { type: 'context:compressed'; messagesCompressed: number }
 

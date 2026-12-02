@@ -89,7 +89,9 @@ function UrlBar({ onReload, onOpenInNewTab }: { onReload: () => void; onOpenInNe
         title={preview.url ?? ''}
       >
         {isEmpty
-          ? 'No preview yet — agent must run a dev server'
+          ? preview.lastReason === 'hibernated' || preview.lastReason === 'restored'
+            ? 'Preview stopped — session was idle'
+            : 'No preview yet — agent must run a dev server'
           : isCrashed
             ? `${preview.url ?? ''}  ·  server stopped`
             : preview.url}
@@ -108,13 +110,17 @@ function UrlBar({ onReload, onOpenInNewTab }: { onReload: () => void; onOpenInNe
 }
 
 function EmptyState() {
+  const { preview } = useStore()
+  const slept = preview.lastReason === 'hibernated' || preview.lastReason === 'restored'
   return (
     <div className="h-full flex items-center justify-center text-neutral-500 text-sm px-6 text-center">
       <div>
         <div className="text-2xl mb-2 opacity-40">⌘</div>
-        <p>No preview yet.</p>
+        <p>{slept ? 'Preview stopped while the session was idle.' : 'No preview yet.'}</p>
         <p className="text-xs mt-1 text-neutral-600">
-          Ask the agent to start a dev server — once a port opens, the preview will appear here.
+          {slept
+            ? 'Your files are saved. Ask the agent to start the dev server again to bring the preview back.'
+            : 'Ask the agent to start a dev server — once a port opens, the preview will appear here.'}
         </p>
       </div>
     </div>

@@ -26,6 +26,9 @@ export const abortProcessTool: Tool<Input, Output> = {
 
     if (proc) {
       ctx.processManager!.updateStatus(input.name, 'stopped')
+      if (wasRunning && proc.port !== undefined) {
+        ctx.emitEvent?.({ type: 'preview:unavailable', sessionId: ctx.sessionId ?? '', port: proc.port, reason: 'stopped' })
+      }
     }
 
     // Nothing to kill if we never started it. Treat as idempotent success.

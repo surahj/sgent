@@ -1,6 +1,6 @@
 import { randomUUID } from '../lib/uuid.js'
 import { create } from 'zustand'
-import type { SessionDto, SessionDetailDto, AgentEvent, PermissionPromptDto, PermissionDecision, UserMessageEvent, DirEntry, OpenFile, PtyTab } from '../lib/types.js'
+import type { SessionDto, SessionDetailDto, AgentEvent, PermissionPromptDto, PermissionDecision, UserMessageEvent, DirEntry, OpenFile, PtyTab, PreviewUnavailableReason } from '../lib/types.js'
 import { wsClient, agentEventFromWire, promptFromWire } from '../lib/ws.js'
 import { writeToPty, disposePty } from '../terminal/ptyRegistry.js'
 import { historyEventsFromMessages } from '../lib/history.js'
@@ -95,12 +95,12 @@ interface PreviewSlice {
     // blue-dot indicator on the Preview tab when they're on another tab.
     unread: boolean
     // 'restored' / 'crashed' / 'stopped' — drives the URL bar copy.
-    lastReason: 'crashed' | 'stopped' | 'restored' | null
+    lastReason: PreviewUnavailableReason | null
   }
   centerTab: CenterTab
   setCenterTab: (tab: CenterTab) => void
   onPreviewAvailable: (port: number, url: string) => void
-  onPreviewUnavailable: (port: number, reason: 'crashed' | 'stopped' | 'restored') => void
+  onPreviewUnavailable: (port: number, reason: PreviewUnavailableReason) => void
   setPreviewStatus: (status: PreviewStatus) => void
   resetPreview: () => void
 }
@@ -604,12 +604,15 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   onPreviewUnavailable(_port, reason) {
+    // restored/hibernated: the container was replaced, so the old URL is
+    // dead (it would load a blank 502), not merely stopped.
+    const gone = reason === 'restored' || reason === 'hibernated'
     set((st) => ({
       preview: {
         ...st.preview,
-        status: reason === 'restored' ? 'empty' : 'crashed',
+        status: gone ? 'empty' : 'crashed',
         lastReason: reason,
-        url: reason === 'restored' ? null : st.preview.url,
+        url: gone ? null : st.preview.url,
       },
     }))
   },

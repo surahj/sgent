@@ -116,6 +116,45 @@ export class SessionManager {
 
   constructor(private readonly opts: SessionManagerOptions) {
     this.serverStartedAt = opts.serverStartedAt ?? Date.now()
+    opts.orchestrator.onSessionHibernated((id) => this.onHibernated(id))
+  }
+
+  /**
+   * The container is gone: its RPC client is closed, its processes are dead,
+   * and a restore gets new host ports. Drop everything that pointed at it —
+   * otherwise the next message runs tools on a closed client, Caddy keeps
+   * proxying to a dead port, and the UI (incl. WS replay) shows a blank 502.
+   */
+  private onHibernated(id: string): void {
+    const p = this.opts.persistence
+    const ms = this.sessions.get(id)
+    const ports = new Set<number>()
+    if (ms) {
+      ms.ctx = null
+      for (const name of ms.processManager.reconcile()) {
+        const port = ms.processManager.get(name)?.port
+        if (port !== undefined) ports.add(port)
+      }
+      for (const port of ms.state.previewPorts ?? []) ports.add(port)
+      if (ms.state.previewPorts?.length) {
+        ms.state.previewPorts = []
+        p?.sessions.updateState(id, ms.state, ms.lastTurnAt)
+      }
+    } else {
+      // Not hydrated since boot (e.g. only the file tree touched it).
+      const row = p?.sessions.get(id)
+      if (row?.state.previewPorts?.length) {
+        for (const port of row.state.previewPorts) ports.add(port)
+        p!.sessions.updateState(id, { ...row.state, previewPorts: [] }, row.updatedAt)
+      }
+    }
+    for (const port of ports) {
+      this.opts.fanout.publish(id, {
+        type: 'agent',
+        event: { type: 'preview:unavailable', sessionId: id, port, reason: 'hibernated' },
+      })
+    }
+    void this.opts.caddy?.removeSession(id)
   }
 
   boot(): { resetCount: number } {
@@ -622,6 +661,10 @@ export class SessionManager {
       let result: IteratorResult<AgentEvent, unknown>
       while (!(result = await gen.next()).done) {
         const ev = result.value
+        // Keep the idle clock fresh for the whole turn, not just its start —
+        // a turn longer than the idle timeout would otherwise be hibernated
+        // out from under itself.
+        this.opts.orchestrator.trackActivity(id)
         fanout.publish(id, { type: 'agent', event: ev })
         if (ev.type === 'tool_call_result') {
           const toolEv = ev as Extract<AgentEvent, { type: 'tool_call_result' }>

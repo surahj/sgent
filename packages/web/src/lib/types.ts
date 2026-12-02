@@ -25,6 +25,8 @@ export interface PermissionPromptDto {
 
 export type PermissionDecision = 'once' | 'session' | 'always' | 'deny'
 
+export type PreviewUnavailableReason = 'crashed' | 'stopped' | 'restored' | 'hibernated'
+
 // Mirror of AgentEvent from @sgent/core — must stay in sync with packages/core/src/types.ts
 export type AgentEvent =
   | { type: 'text_delta'; delta: string }
@@ -37,7 +39,7 @@ export type AgentEvent =
   | { type: 'permission:resolved'; promptId: string; decision: 'allow' | 'deny'; via: string }
   | { type: 'permission:timeout'; promptId: string }
   | { type: 'preview:available'; sessionId: string; port: number; url: string }
-  | { type: 'preview:unavailable'; sessionId: string; port: number; reason: 'crashed' | 'stopped' | 'restored' }
+  | { type: 'preview:unavailable'; sessionId: string; port: number; reason: PreviewUnavailableReason }
   | { type: 'deploy:done'; url: string; projectName: string }
   | { type: 'context:compressed'; messagesCompressed: number }
   | { type: string; [key: string]: unknown }

@@ -153,6 +153,9 @@ function setupCrashHandler(ctx: SandboxContext, input: Input, initialPtyId: stri
 
   let currentPtyId = initialPtyId
   let unsub: () => void = () => {}
+  // register() on restart drops the entry's port until it's re-detected, so
+  // remember the last one we announced for the give-up event.
+  let lastPort = ctx.processManager.get(input.name)?.port
 
   const restart = async () => {
     const proc = ctx.processManager!.get(input.name)
@@ -163,8 +166,16 @@ function setupCrashHandler(ctx: SandboxContext, input: Input, initialPtyId: stri
 
     ctx.processManager!.updateStatus(input.name, 'crashed')
 
-    if (proc.crashCount >= MAX_CRASH_RESTARTS) {
+    // Giving up: tell the UI and Caddy, or the preview URL silently 502s.
+    const giveUp = () => {
       unsub()
+      if (lastPort !== undefined) {
+        ctx.emitEvent?.({ type: 'preview:unavailable', sessionId: ctx.sessionId ?? '', port: lastPort, reason: 'crashed' })
+      }
+    }
+
+    if (proc.crashCount >= MAX_CRASH_RESTARTS) {
+      giveUp()
       return
     }
 
@@ -173,13 +184,17 @@ function setupCrashHandler(ctx: SandboxContext, input: Input, initialPtyId: stri
       command: input.command,
       cwd: input.cwd ?? '/workspace',
     })
-    if (!startResult.ok || !startResult.value) return
+    if (!startResult.ok || !startResult.value) {
+      giveUp()
+      return
+    }
 
     currentPtyId = startResult.value.ptyId
     ctx.processManager!.register(input.name, startResult.value.pid, { ptyId: currentPtyId })
 
     const portResult = await waitForPort(ctx, currentPtyId, input.name, input.port)
     if (portResult.ok) {
+      lastPort = portResult.port
       ctx.processManager!.updatePort(input.name, portResult.port)
       ctx.processManager!.updateStatus(input.name, 'running')
       const url = buildPreviewUrl(ctx.sessionId, portResult.port)

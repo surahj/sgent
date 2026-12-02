@@ -114,6 +114,13 @@ export class Hibernator {
       }
       return { ok: false, reason: 'snapshot write failed' }
     }
+    // Returning from the generator does not always make pipeline() throw —
+    // if the over-cap chunk was the last one, it resolves. Never commit a
+    // truncated snapshot: the container is deleted right after.
+    if (capExceeded) {
+      try { unlinkSync(snapPath) } catch { /* best effort */ }
+      return { ok: false, reason: `snapshot exceeded ${cap} bytes` }
+    }
 
     // Persist the snapshot path then kill the container
     this.opts.repo.setSnapshotPath(sessionId, snapPath)
@@ -198,11 +205,20 @@ export class Hibernator {
     }
     // Hibernate serially to avoid I/O spikes
     for (const { sessionId, containerId } of toHibernate) {
+      let reason: string
       try {
-        await this.hibernate(sessionId, containerId)
-      } catch {
-        // best effort; leave session tracked, try again next tick
+        const res = await this.hibernate(sessionId, containerId)
+        if (res.ok) continue
+        reason = res.reason
+      } catch (err) {
+        reason = err instanceof Error ? err.message : String(err)
       }
+      // Failed (typically: workspace over the snapshot cap, e.g. node_modules).
+      // Retry after another idle period, not on the next 30s tick — each
+      // attempt streams up to maxSnapshotBytes of tar out of Docker.
+      const entry = this.tracked.get(sessionId)
+      if (entry) entry.lastActivityAt = Date.now()
+      console.warn(`[hibernate] session ${sessionId} stays awake: ${reason}`)
     }
   }
 

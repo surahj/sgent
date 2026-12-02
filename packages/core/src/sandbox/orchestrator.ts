@@ -56,6 +56,7 @@ export class SandboxOrchestrator {
   private hibernator: Hibernator | null = null
   /** ensureContainer lock: prevents double-restores for the same session */
   private ensuring = new Map<string, Promise<SandboxContext>>()
+  private hibernatedListeners = new Set<(sessionId: string) => void>()
 
   constructor(private readonly opts: OrchestratorOptions = {}) {
     this.image = opts.image ?? DEFAULT_IMAGE
@@ -100,9 +101,31 @@ export class SandboxOrchestrator {
             s.ctx.rpcClient?.close()
             this.sessions.delete(sessionId)
           }
+          this.notifyHibernated(sessionId)
         },
       })
       this.hibernator.start()
+    }
+  }
+
+  /**
+   * Subscribe to hibernations. Holders of a session's SandboxContext must
+   * drop it here: its RPC client is closed, its processes are dead, and the
+   * restored container gets new host ports. Returns an unsubscribe function.
+   */
+  onSessionHibernated(listener: (sessionId: string) => void): () => void {
+    this.hibernatedListeners.add(listener)
+    return () => this.hibernatedListeners.delete(listener)
+  }
+
+  /** Fan a hibernation out to listeners. Public so tests can simulate one. */
+  notifyHibernated(sessionId: string): void {
+    for (const listener of this.hibernatedListeners) {
+      try {
+        listener(sessionId)
+      } catch (err) {
+        console.warn('[orchestrator] hibernation listener failed:', err instanceof Error ? err.message : err)
+      }
     }
   }
 
