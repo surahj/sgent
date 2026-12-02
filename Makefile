@@ -9,7 +9,7 @@ CYAN  := \033[36m
 YELLOW:= \033[33m
 RESET := \033[0m
 
-.PHONY: help setup build-sandbox dev stop restart logs clean test typecheck
+.PHONY: help setup build-sandbox dev stop restart logs clean test typecheck native-check
 
 help: ## Show available commands
 	@printf "$(BOLD)Sgent — self-hostable AI coding agent$(RESET)\n\n"
@@ -56,18 +56,7 @@ dev: ## Start backend (:8787) + frontend (:5173)
 	@if ! docker info >/dev/null 2>&1; then \
 		printf "$(YELLOW)Docker is not running$(RESET)\n"; exit 1; \
 	fi
-	@# Detect better-sqlite3 ABI mismatch (multiple Node versions on PATH
-	@# can leave the .node binary built for a different MODULE_VERSION than
-	@# the active Node). Auto-rebuild and re-verify before the backend
-	@# tries to load it. Probe from packages/core where the dep is resolvable.
-	@if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
-		printf "$(YELLOW)→ better-sqlite3 ABI mismatch — auto-rebuilding for $$(node --version)...$(RESET)\n"; \
-		pnpm -r rebuild better-sqlite3 >/dev/null 2>&1 || true; \
-		if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
-			printf "$(YELLOW)Auto-rebuild failed. Run $(CYAN)make rebuild-native$(RESET) manually.$(RESET)\n"; exit 1; \
-		fi; \
-		printf "  $(GREEN)rebuilt for $$(node --version)$(RESET)\n"; \
-	fi
+	@$(MAKE) --no-print-directory native-check
 	@mkdir -p logs
 	@printf "$(BOLD)→ Starting Sgent...$(RESET)\n"
 	@( cd packages/server && \
@@ -137,7 +126,21 @@ rebuild-native: ## Rebuild native addons (better-sqlite3) for the active Node ve
 	@pnpm -r rebuild better-sqlite3
 	@printf "  $(GREEN)Done$(RESET)\n"
 
-test: ## Run unit tests across all packages
+native-check:
+	@# Detect a better-sqlite3 ABI mismatch (switching Node versions leaves
+	@# the .node binary built for a different MODULE_VERSION than the active
+	@# Node). Auto-rebuild and re-verify. Probe from packages/core, where the
+	@# dependency resolves.
+	@if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
+		printf "$(YELLOW)→ better-sqlite3 ABI mismatch — auto-rebuilding for $$(node --version)...$(RESET)\n"; \
+		pnpm -r rebuild better-sqlite3 >/dev/null 2>&1 || true; \
+		if ! ( cd packages/core && node -e "const D=require('better-sqlite3');new D(':memory:').close()" >/dev/null 2>&1 ); then \
+			printf "$(YELLOW)Auto-rebuild failed. Run $(CYAN)make rebuild-native$(RESET) manually.$(RESET)\n"; exit 1; \
+		fi; \
+		printf "  $(GREEN)rebuilt for $$(node --version)$(RESET)\n"; \
+	fi
+
+test: native-check ## Run unit tests across all packages
 	@pnpm -r test
 
 typecheck: ## Run TypeScript type-check across all packages
