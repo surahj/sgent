@@ -51,6 +51,7 @@ export function historyEventsFromMessages(messages: RawMessage[]): HistoryFeedEv
           const name = String(block['name'] ?? 'unknown')
           toolNames.set(id, name)
           events.push({ type: 'tool_call_start', id, name })
+          if ('input' in block) events.push({ type: 'tool_call_input', id, name, input: block['input'] })
         }
       }
     } else if (isToolResult) {

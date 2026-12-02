@@ -33,6 +33,7 @@ export type PreviewUnavailableReason = 'crashed' | 'stopped' | 'restored' | 'hib
 export type AgentEvent =
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_call_start'; id: string; name: string }
+  | { type: 'tool_call_input'; id: string; name: string; input: unknown }
   | { type: 'tool_call_result'; id: string; name: string; result: { ok: boolean; value?: unknown; error?: string; truncated?: boolean } }
   | { type: 'turn_start'; turn: number }
   | { type: 'turn_end'; turn: number; usage: { input: number; output: number; cacheRead: number; cacheWrite: number } }

@@ -64,15 +64,30 @@ dev: ## Start backend (:$$PORT, default 8787) + frontend (:$$WEB_PORT, default 5
 		printf "$(YELLOW)Docker is not running$(RESET)\n"; exit 1; \
 	fi
 	@$(MAKE) --no-print-directory native-check
+	@# A busy port would otherwise pass the health checks below against
+	@# whatever already listens there.
+	@for p in $(PORT) $(WEB_PORT); do \
+		if lsof -nP -iTCP:$$p -sTCP:LISTEN -t >/dev/null 2>&1; then \
+			printf "$(YELLOW)Port $$p is already in use$(RESET) by %s\n" \
+				"$$(lsof -nP -iTCP:$$p -sTCP:LISTEN | awk 'NR==2 {print $$1 " (PID " $$2 ")"}')"; \
+			printf "  Stop it, or choose other ports: $(CYAN)PORT=… WEB_PORT=… make dev$(RESET)\n"; \
+			exit 1; \
+		fi; \
+	done
 	@mkdir -p logs
 	@printf "$(BOLD)→ Starting Sgent...$(RESET)\n"
+	@# exec: the recorded PID is the server itself, not a wrapper shell, so
+	@# `make stop` can signal it.
 	@( cd packages/server && \
-	   node --env-file=$(ROOT)/.env --watch --import tsx src/index.ts \
+	   exec node --env-file=$(ROOT)/.env --watch --import tsx src/index.ts \
 	   >> $(ROOT)/logs/server.log 2>&1 ) & echo $$! > .dev.pids
 	@printf "  waiting for backend (:$(PORT))"
-	@for i in $$(seq 1 60); do \
+	@pid=$$(sed -n 1p .dev.pids); for i in $$(seq 1 60); do \
 		if curl -fsS http://localhost:$(PORT)/api/health >/dev/null 2>&1; then \
 			printf " $(GREEN)ready$(RESET)\n"; break; \
+		fi; \
+		if ! kill -0 $$pid 2>/dev/null; then \
+			printf " $(YELLOW)exited$(RESET) — see logs/server.log\n"; rm -f .dev.pids; exit 1; \
 		fi; \
 		if [ "$$i" = "60" ]; then \
 			printf " $(YELLOW)timeout$(RESET) — see logs/server.log\n"; exit 1; \
@@ -80,10 +95,14 @@ dev: ## Start backend (:$$PORT, default 8787) + frontend (:$$WEB_PORT, default 5
 		printf "."; sleep 0.5; \
 	done
 	@( cd packages/web && \
-	   ./node_modules/.bin/vite \
+	   exec node $(ROOT)/packages/web/node_modules/vite/bin/vite.js \
 	   >> $(ROOT)/logs/web.log 2>&1 ) & echo $$! >> .dev.pids
 	@printf "  waiting for frontend (:$(WEB_PORT))"
-	@for i in $$(seq 1 30); do \
+	@pid=$$(sed -n 2p .dev.pids); for i in $$(seq 1 30); do \
+		if ! kill -0 $$pid 2>/dev/null; then \
+			printf " $(YELLOW)exited$(RESET) — see logs/web.log (stopping the backend)\n"; \
+			$(MAKE) --no-print-directory stop >/dev/null; exit 1; \
+		fi; \
 		if curl -fsS http://localhost:$(WEB_PORT) >/dev/null 2>&1; then \
 			printf " $(GREEN)ready$(RESET)\n"; break; \
 		fi; \
@@ -99,18 +118,34 @@ dev: ## Start backend (:$$PORT, default 8787) + frontend (:$$WEB_PORT, default 5
 	@printf "  Logs     → $(CYAN)make logs$(RESET)  (or tail -f logs/server.log)\n"
 	@printf "  Stop     → $(CYAN)make stop$(RESET)\n\n"
 
+# Command lines `make dev` starts, specific to this checkout so other projects'
+# servers are never matched. The [.] keeps each pattern from matching the shell
+# running this recipe, whose own command line contains the pattern text.
+DEV_PROCS := env-file=$(ROOT)/[.]env|$(ROOT)/packages/web/node_modules/vite/bin/vite[.]js
+
 stop: ## Stop the running dev stack
-	@if [ ! -f .dev.pids ]; then \
-		printf "No running stack found.\n"; exit 0; \
-	fi
 	@printf "$(BOLD)→ Stopping Sgent...$(RESET)\n"
-	@while IFS= read -r pid; do \
-		if [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; then \
-			kill "$$pid" 2>/dev/null && printf "  stopped PID $$pid\n" || true; \
+	@if [ -f .dev.pids ]; then \
+		while IFS= read -r pid; do \
+			if [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; then \
+				kill "$$pid" 2>/dev/null && printf "  stopped PID $$pid\n" || true; \
+			fi; \
+		done < .dev.pids; \
+	fi
+	@# Wait for exit (the backend stops its Caddy on SIGTERM) so `restart`
+	@# doesn't race the old instance for the ports. Whatever remains — a lost or
+	@# stale .dev.pids — gets the fallback signal, then a second wait.
+	@for pass in 1 2; do \
+		for i in $$(seq 1 20); do \
+			pgrep -f "$(DEV_PROCS)" >/dev/null || break; sleep 0.25; \
+		done; \
+		pgrep -f "$(DEV_PROCS)" >/dev/null || break; \
+		if [ "$$pass" = 1 ]; then \
+			pkill -f "$(DEV_PROCS)" && printf "  stopped leftover processes\n"; \
+		else \
+			printf "  $(YELLOW)still running after 10s:$(RESET) %s\n" "$$(pgrep -f '$(DEV_PROCS)' | tr '\n' ' ')"; \
 		fi; \
-	done < .dev.pids
-	@pkill -f "packages/server.*src/index.ts" 2>/dev/null || true
-	@pkill -f "packages/web/node_modules/.bin/vite" 2>/dev/null || true
+	done; true
 	@rm -f .dev.pids
 	@printf "  $(GREEN)Done$(RESET)\n"
 

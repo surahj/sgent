@@ -208,6 +208,9 @@ export async function* agentLoop(
       name: c.name,
       input: parseToolInput(c.jsonAccum),
     }))
+    for (const c of pendingCalls) {
+      yield { type: 'tool_call_input', id: c.id, name: c.name, input: c.input }
+    }
 
     // Loop CB: if the agent keeps calling the same (name, input) over and over,
     // abort the turn before we dispatch yet another copy. We record every call

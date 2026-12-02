@@ -50,6 +50,13 @@ export function deriveItems(events: AnyEvent[]): ChatItem[] {
         break
       }
 
+      case 'tool_call_input': {
+        const e = ev as Extract<AgentEvent, { type: 'tool_call_input' }>
+        const item = toolMap.get(e.id)
+        if (item) item.input = e.input
+        break
+      }
+
       case 'tool_call_result': {
         const e = ev as Extract<AgentEvent, { type: 'tool_call_result' }>
         const item = toolMap.get(e.id)

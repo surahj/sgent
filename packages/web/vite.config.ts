@@ -17,6 +17,9 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     server: {
       port: Number(env['WEB_PORT'] || 5173),
+      // Fail rather than silently move to the next port: `make dev`'s health
+      // check would otherwise pass against whatever already holds WEB_PORT.
+      strictPort: true,
       proxy: {
         '/api': `http://${api}`,
         '/ws': { target: `ws://${api}`, ws: true },
