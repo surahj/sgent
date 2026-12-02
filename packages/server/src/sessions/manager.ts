@@ -5,6 +5,7 @@ import {
   createSession as createCoreSession,
   DEFAULT_PROJECT_ID,
   defaultSessionState,
+  previewUrl,
   type AgentEvent,
   type ContentBlock,
   type Db,
@@ -406,23 +407,7 @@ export class SessionManager {
         })
         return { accepted: true }
       }
-      // Tools (start_dev_server, abort_process) need processManager + the
-      // ability to fan events out mid-turn (preview:available).
-      ms.ctx.sessionId = id
-      ms.ctx.processManager = ms.processManager
-      // Preview events arrive only here, never through the agent loop's
-      // event stream — tools emit them directly, also between turns when a
-      // crashed dev server is restarted.
-      ms.ctx.emitEvent = (event) => {
-        this.opts.fanout.publish(id, { type: 'agent', event })
-        if (event.type === 'preview:available') {
-          void this.registerPreviewRoute(id, event.port)
-          this.setPreviewPort(id, ms, event.port, true)
-        } else if (event.type === 'preview:unavailable') {
-          void this.opts.caddy?.removeRoute(id, event.port)
-          this.setPreviewPort(id, ms, event.port, false)
-        }
-      }
+      this.wireCtx(id, ms, ms.ctx)
       // If we just restored from hibernate, every named process the old
       // container had running is now dead. Mark them crashed and emit
       // preview:unavailable for any that had an active port so the UI
@@ -666,6 +651,70 @@ export class SessionManager {
     ms.persistedFrom = ms.core.messages.length
   }
 
+  /** Attach a sandbox context to a session. */
+  private wireCtx(id: string, ms: ManagedSession, ctx: SandboxContext): void {
+    // Tools (start_dev_server, abort_process) need processManager + the
+    // ability to fan events out mid-turn (preview:available).
+    ctx.sessionId = id
+    ctx.processManager = ms.processManager
+    // Preview events arrive only here, never through the agent loop's
+    // event stream — tools emit them directly, also between turns when a
+    // crashed dev server is restarted.
+    ctx.emitEvent = (event) => {
+      this.opts.fanout.publish(id, { type: 'agent', event })
+      if (event.type === 'preview:available') {
+        void this.registerPreviewRoute(id, event.port)
+        this.setPreviewPort(id, ms, event.port, true)
+      } else if (event.type === 'preview:unavailable') {
+        void this.opts.caddy?.removeRoute(id, event.port)
+        this.setPreviewPort(id, ms, event.port, false)
+      }
+    }
+  }
+
+  /**
+   * After a backend restart, bring back previews whose dev servers kept
+   * running in containers that survived it. Without this the routes (fresh
+   * Caddy) and the UI's preview state (fresh WS buffer) stayed gone until the
+   * next message. Call once the orchestrator and Caddy have booted.
+   */
+  async restorePreviews(): Promise<void> {
+    const p = this.opts.persistence
+    if (!p) return
+    for (const row of p.sessions.list()) {
+      if (!row.state.previewPorts?.length || row.status === 'hibernated') continue
+      try {
+        await this.restoreSessionPreviews(row.id)
+      } catch (err) {
+        console.warn(`[previews] restore failed for ${row.id}:`, err instanceof Error ? err.message : err)
+      }
+    }
+  }
+
+  private async restoreSessionPreviews(id: string): Promise<void> {
+    const ms = await this.hydrate(id)
+    if (!ms || ms.ctx || this.inFlight.has(id)) return
+    const ports = [...(ms.state.previewPorts ?? [])]
+    const ctx = await this.opts.orchestrator.reconnectExisting(id)
+    // A message attached the container meanwhile; it replays routes itself.
+    if (ms.ctx || this.inFlight.has(id)) return
+    if (!ctx) {
+      // The container is gone (e.g. Docker restarted): nothing is serving.
+      for (const port of ports) this.setPreviewPort(id, ms, port, false)
+      return
+    }
+    this.wireCtx(id, ms, ctx)
+    ms.ctx = ctx
+    for (const port of ports) {
+      if (!(await isListening(ctx, port))) {
+        // Died while the backend was down — nothing watched it then.
+        this.setPreviewPort(id, ms, port, false)
+        continue
+      }
+      ctx.emitEvent!({ type: 'preview:available', sessionId: id, port, url: previewUrl(id, port) })
+    }
+  }
+
   /**
    * Snapshot history at a turn boundary. Every event for these messages has
    * been published by now (the user message has none; a turn's last event
@@ -766,4 +815,18 @@ function roleForPersist(role: 'user' | 'assistant', content: ContentBlock[]): 'u
   if (role === 'assistant') return 'assistant'
   if (content.length > 0 && content.every((c) => c.type === 'tool_result')) return 'tool'
   return 'user'
+}
+
+/**
+ * Is something accepting connections on `port` inside the sandbox? Probed
+ * from within the container: a host-side probe can't tell, since Docker's
+ * port proxy accepts connections even when nothing listens behind it.
+ */
+async function isListening(ctx: SandboxContext, port: number): Promise<boolean> {
+  if (ctx.type !== 'sandbox-rpc' || !ctx.rpcClient) return true
+  const res = await ctx.rpcClient.call<{ exitCode: number | null }>('run_command', {
+    command: `(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null`,
+    timeout: 5_000,
+  })
+  return res.ok && res.value?.exitCode === 0
 }

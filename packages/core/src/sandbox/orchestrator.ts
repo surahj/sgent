@@ -56,6 +56,8 @@ export class SandboxOrchestrator {
   private hibernator: Hibernator | null = null
   /** ensureContainer lock: prevents double-restores for the same session */
   private ensuring = new Map<string, Promise<SandboxContext>>()
+  /** reconnectExisting lock: one RPC client per surviving container */
+  private reconnecting = new Map<string, Promise<SandboxContext | null>>()
   private hibernatedListeners = new Set<(sessionId: string) => void>()
 
   constructor(private readonly opts: OrchestratorOptions = {}) {
@@ -168,6 +170,9 @@ export class SandboxOrchestrator {
    * Concurrent calls for the same sessionId share a single Promise.
    */
   async ensureContainer(sessionId: string): Promise<SandboxContext> {
+    // Let a concurrent reconnectExisting finish first, or both would attach
+    // their own RPC client to the same container.
+    await this.reconnecting.get(sessionId)
     const existing = this.sessions.get(sessionId)
     if (existing) return existing.ctx
 
@@ -204,6 +209,27 @@ export class SandboxOrchestrator {
     if (reconnected) return reconnected
 
     return this.startSession(sessionId)
+  }
+
+  /**
+   * Reattach to the session's container only if it is already running (e.g.
+   * it survived a backend restart). Never starts or restores one — callers
+   * use this to look, not to wake a session up. Returns null if there is none.
+   */
+  async reconnectExisting(sessionId: string): Promise<SandboxContext | null> {
+    const existing = this.sessions.get(sessionId)
+    if (existing) return existing.ctx
+    const ensuring = this.ensuring.get(sessionId)
+    if (ensuring) return ensuring.catch(() => null)
+    const pending = this.reconnecting.get(sessionId)
+    if (pending) return pending
+    const p = this.tryReconnectContainer(sessionId)
+    this.reconnecting.set(sessionId, p)
+    try {
+      return await p
+    } finally {
+      this.reconnecting.delete(sessionId)
+    }
   }
 
   /**

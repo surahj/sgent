@@ -221,8 +221,36 @@ export const useStore = create<Store>((set, get) => ({
     // pane, but events up to historyEventId are already in the REST history:
     // rendering them again duplicated whole turns, and re-firing their
     // toasts/prompts resurrected stale UI.
-    const historyEventId = s.historyEventId ?? 0
+    let historyEventId = s.historyEventId ?? 0
     const inHistory = (ev: { eventId: number }) => ev.eventId <= historyEventId
+
+    // A backend restart renumbers WS events from 1, so the automatic
+    // reconnect (since=<old id>) skips the new server's first events — e.g.
+    // the preview:available it publishes for a dev server that survived —
+    // and the old cursor would hide more. On a new server instance, reload
+    // history and replay its buffer from scratch.
+    let serverStartedAt: number | null = null
+    const resync = async () => {
+      const token = selectToken
+      const r = await fetch(`/api/sessions/${id}`).catch(() => null)
+      if (token !== selectToken || !r?.ok) return
+      const fresh = await r.json() as SessionDetailDto
+      if (token !== selectToken) return
+      historyEventId = fresh.historyEventId ?? 0
+      set({
+        events: historyEventsFromMessages(fresh.messages ?? []) as (AgentEvent | UserMessageEvent)[],
+        pendingPrompt: null,
+        status: 'idle',
+        preview: { url: null, port: null, status: 'empty', unread: false, lastReason: null },
+      })
+      wsClient.disconnect()
+      wsClient.connect(id)
+    }
+    wsCleanups.push(wsClient.on('hello', (ev) => {
+      const restarted = serverStartedAt !== null && ev.serverStartedAt !== serverStartedAt
+      serverStartedAt = ev.serverStartedAt
+      if (restarted) void resync()
+    }))
 
     wsClient.disconnect()
     wsClient.connect(id)

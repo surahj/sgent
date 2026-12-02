@@ -97,7 +97,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   console.log(`sgent server listening on http://${host}:${port}  auth=${auth.kind}`)
 
   // Sweep leaked containers and warm the pool in the background.
-  void (async () => {
+  const sandboxReady = (async () => {
     try {
       // Preserve containers for sessions still in the DB so dev servers
       // survive backend restarts (tsx --watch). Only orphaned containers
@@ -120,7 +120,13 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   // Caddy boot is best-effort: if the binary isn't installed or the admin
   // API never comes up, preview routes silently no-op. Don't block the
   // HTTP listener or the pool warm-up on it.
-  void caddy.boot()
+  const caddyReady = caddy.boot()
+
+  // Previews whose containers survived this restart need their routes and UI
+  // state back; that needs both the hibernator (tracking) and Caddy (routes).
+  void Promise.all([sandboxReady, caddyReady])
+    .then(() => manager.restorePreviews())
+    .catch((err) => console.warn('[startup] preview restore failed:', err instanceof Error ? err.message : err))
 
   return {
     port,
