@@ -91,6 +91,11 @@ export class SessionFanout {
     if (subs.size === 0) this.subs.delete(sessionId)
   }
 
+  /** Id of the most recent event published to a session (0 if none). */
+  lastEventId(sessionId: string): number {
+    return this.nextId.get(sessionId) ?? 0
+  }
+
   /** Test/debug helpers. */
   subscriberCount(sessionId: string): number {
     return this.subs.get(sessionId)?.size ?? 0

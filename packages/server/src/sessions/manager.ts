@@ -43,6 +43,11 @@ export interface SessionListing {
 export interface SessionDetail extends SessionListing {
   messages: Session['messages']
   permissionMode: PermissionMode
+  /**
+   * Last fanout eventId whose content `messages` already includes. A client
+   * that replays the WS buffer must not render events up to this id again.
+   */
+  historyEventId: number
 }
 
 interface ManagedSession {
@@ -63,6 +68,14 @@ interface ManagedSession {
    * tool_results and producing API-rejected message histories.
    */
   persistOrd: number
+  /**
+   * Messages as of the last turn boundary, paired with the fanout eventId
+   * they cover. GET serves this, not core.messages: mid-turn the loop pushes
+   * messages whose events are also in the WS buffer, so serving the live
+   * array would render the in-flight turn twice on reload.
+   */
+  history: Session['messages']
+  historyEventId: number
   state: SessionState
   // Per-session named-process registry. Tools (start_dev_server, abort_process)
   // read/write this via SandboxContext.processManager; survives turns but is
@@ -213,6 +226,8 @@ export class SessionManager {
       turn: 0,
       persistedFrom: 0,
       persistOrd: 0,
+      history: [],
+      historyEventId: this.opts.fanout.lastEventId(id),
       state,
       processManager: createProcessManager(),
     }
@@ -226,8 +241,9 @@ export class SessionManager {
     if (!ms) return undefined
     return {
       ...this.toListing(id, ms),
-      messages: ms.core.messages,
+      messages: ms.history,
       permissionMode: ms.core.permissionMode,
+      historyEventId: ms.historyEventId,
     }
   }
 
@@ -452,6 +468,7 @@ export class SessionManager {
 
     appendUserMessage(ms.core, content)
     this.persistTail(id, ms)
+    this.markHistory(id, ms)
 
     ms.core.abortController = new AbortController()
     ms.ctx.abortSignal = ms.core.abortController.signal
@@ -617,6 +634,10 @@ export class SessionManager {
       turn: p.messages.maxPosition(id).turn,
       persistedFrom: messages.length,
       persistOrd: p.messages.maxPosition(id).ord + 1,
+      history: messages.slice(),
+      // Anything already buffered (e.g. a hibernation notice) is not chat
+      // content, so the snapshot covers it.
+      historyEventId: this.opts.fanout.lastEventId(id),
       state: row.state,
       processManager: createProcessManager(),
     }
@@ -643,6 +664,16 @@ export class SessionManager {
       }
     })
     ms.persistedFrom = ms.core.messages.length
+  }
+
+  /**
+   * Snapshot history at a turn boundary. Every event for these messages has
+   * been published by now (the user message has none; a turn's last event
+   * precedes runTurn's finally), so the snapshot covers up to lastEventId.
+   */
+  private markHistory(id: string, ms: ManagedSession): void {
+    ms.history = ms.core.messages.slice()
+    ms.historyEventId = this.opts.fanout.lastEventId(id)
   }
 
   private async runTurn(id: string, ms: ManagedSession): Promise<void> {
@@ -688,6 +719,7 @@ export class SessionManager {
     } finally {
       this.inFlight.delete(id)
       this.persistTail(id, ms)
+      this.markHistory(id, ms)
       const p = this.opts.persistence
       if (p) {
         ms.state.cost.input = ms.core.totalInputTokens

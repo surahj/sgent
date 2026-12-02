@@ -217,11 +217,29 @@ export const useStore = create<Store>((set, get) => ({
       centerTab: 'editor',
     })
 
+    // Connect from 0 so buffered preview events still restore the preview
+    // pane, but events up to historyEventId are already in the REST history:
+    // rendering them again duplicated whole turns, and re-firing their
+    // toasts/prompts resurrected stale UI.
+    const historyEventId = s.historyEventId ?? 0
+    const inHistory = (ev: { eventId: number }) => ev.eventId <= historyEventId
+
     wsClient.disconnect()
     wsClient.connect(id)
 
     wsCleanups.push(wsClient.on('agent', (ev) => {
       const event = agentEventFromWire(ev)
+      if (inHistory(ev)) {
+        if (event.type === 'preview:available') {
+          const e = event as Extract<AgentEvent, { type: 'preview:available' }>
+          get().onPreviewAvailable(e.port, e.url)
+        }
+        if (event.type === 'preview:unavailable') {
+          const e = event as Extract<AgentEvent, { type: 'preview:unavailable' }>
+          get().onPreviewUnavailable(e.port, e.reason)
+        }
+        return
+      }
       set((st) => ({ events: [...st.events, event] }))
       if (event.type === 'terminal') {
         set({ status: 'idle' })
@@ -250,12 +268,15 @@ export const useStore = create<Store>((set, get) => ({
       }
     }))
     wsCleanups.push(wsClient.on('permission:prompt', (ev) => {
+      if (inHistory(ev)) return // answered in an earlier turn
       set({ pendingPrompt: promptFromWire(ev) })
     }))
     wsCleanups.push(wsClient.on('error', (ev) => {
+      if (inHistory(ev)) return
       if (!ev.recoverable) get().addToast(ev.message, 'error')
     }))
     wsCleanups.push(wsClient.on('file:changed', (ev) => {
+      if (inHistory(ev)) return // the tree loads fresh for a newly selected session
       get().onFileChanged(ev.path)
       // Collect every ancestor path between the changed file and /workspace
       const ancestors: string[] = []
@@ -275,10 +296,14 @@ export const useStore = create<Store>((set, get) => ({
       })
       for (const dir of toReload) void get().loadDir(dir)
     }))
+    // Terminals are reset on select; buffered output belongs to PTYs this
+    // page never opened.
     wsCleanups.push(wsClient.on('pty:output', (ev) => {
+      if (inHistory(ev)) return
       writeToPty(ev.ptyId, ev.data)
     }))
     wsCleanups.push(wsClient.on('pty:exit', (ev) => {
+      if (inHistory(ev)) return
       disposePty(ev.ptyId)
       set((st) => ({
         terminals: st.terminals.map((t) =>
@@ -288,6 +313,7 @@ export const useStore = create<Store>((set, get) => ({
       }))
     }))
     wsCleanups.push(wsClient.on('pty:error', (ev) => {
+      if (inHistory(ev)) return
       disposePty(ev.ptyId)
       get().addToast(ev.message, 'error')
       set((st) => {

@@ -14,6 +14,8 @@ export interface SessionDetailDto extends SessionDto {
     role: 'user' | 'assistant'
     content: Array<{ type: string; [key: string]: unknown }>
   }>
+  /** Last WS eventId already reflected in `messages`; replayed events up to it are not chat content. */
+  historyEventId?: number
 }
 
 export interface PermissionPromptDto {
