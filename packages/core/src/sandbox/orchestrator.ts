@@ -59,6 +59,9 @@ export class SandboxOrchestrator {
   /** reconnectExisting lock: one RPC client per surviving container */
   private reconnecting = new Map<string, Promise<SandboxContext | null>>()
   private hibernatedListeners = new Set<(sessionId: string) => void>()
+  private restoredListeners = new Set<(sessionId: string, ctx: SandboxContext) => void>()
+  /** Containers kept by cleanupStale (session still in the DB): sessionId → containerId. */
+  private preserved = new Map<string, string>()
 
   constructor(private readonly opts: OrchestratorOptions = {}) {
     this.image = opts.image ?? DEFAULT_IMAGE
@@ -74,7 +77,7 @@ export class SandboxOrchestrator {
     const poolSize = this.opts.poolSize ?? parseInt(process.env['SGENT_POOL_SIZE'] ?? '2', 10)
     const idleMs = this.opts.idleMs ?? parseInt(process.env['SGENT_HIBERNATE_IDLE_MS'] ?? '600000', 10)
     const snapshotDir = this.opts.snapshotDir ?? (process.env['SGENT_SNAPSHOT_DIR'] ?? `${dataDir}/snapshots`)
-    const maxSnapshotBytes = this.opts.maxSnapshotBytes ?? parseInt(process.env['SGENT_SNAPSHOT_MAX_BYTES'] ?? '104857600', 10)
+    const maxSnapshotBytes = this.opts.maxSnapshotBytes ?? parseInt(process.env['SGENT_SNAPSHOT_MAX_BYTES'] ?? String(512 * 1024 * 1024), 10)
 
     const instanceId = resolveInstanceId(dataDir)
 
@@ -103,10 +106,35 @@ export class SandboxOrchestrator {
             s.ctx.rpcClient?.close()
             this.sessions.delete(sessionId)
           }
+          this.preserved.delete(sessionId)
           this.notifyHibernated(sessionId)
         },
       })
+      // Containers that survived a backend restart were never tracked, so
+      // one nobody reopened stayed up forever. Start their idle clocks now.
+      for (const [sessionId, containerId] of this.preserved) {
+        if (!this.sessions.has(sessionId)) this.hibernator.track(sessionId, containerId)
+      }
       this.hibernator.start()
+    }
+  }
+
+  /**
+   * Subscribe to hibernation restores. The listener gets the new container's
+   * context; everything that ran in the old one (dev servers) is gone.
+   */
+  onSessionRestored(listener: (sessionId: string, ctx: SandboxContext) => void): () => void {
+    this.restoredListeners.add(listener)
+    return () => this.restoredListeners.delete(listener)
+  }
+
+  private notifyRestored(sessionId: string, ctx: SandboxContext): void {
+    for (const listener of this.restoredListeners) {
+      try {
+        listener(sessionId, ctx)
+      } catch (err) {
+        console.warn('[orchestrator] restore listener failed:', err instanceof Error ? err.message : err)
+      }
     }
   }
 
@@ -146,7 +174,10 @@ export class SandboxOrchestrator {
     for (const info of containers) {
       // Skip containers for sessions that are still tracked in the DB.
       const sessionId = info.Labels?.['sgent.session']
-      if (sessionId && preserveSessionIds?.has(sessionId)) continue
+      if (sessionId && preserveSessionIds?.has(sessionId)) {
+        if (info.State === 'running') this.preserved.set(sessionId, info.Id)
+        continue
+      }
       try {
         const c = this.docker.getContainer(info.Id)
         if (info.State === 'running') {
@@ -189,6 +220,11 @@ export class SandboxOrchestrator {
   }
 
   private async _doEnsure(sessionId: string): Promise<SandboxContext> {
+    // A container from an older sandbox image keeps running old RPC-agent
+    // code. Move its workspace to a current one (snapshot → restore); its
+    // dev servers are restarted by the restore listeners.
+    await this.migrateIfStale(sessionId)
+
     // Check DB status for hibernated sessions
     const dbRow = this.opts.sessionRepo?.get(sessionId)
     if (dbRow?.status === 'hibernated' && this.hibernator) {
@@ -200,7 +236,10 @@ export class SandboxOrchestrator {
       })
       // startSession already registered in this.sessions
       const s = this.sessions.get(sessionId)
-      if (s) return s.ctx
+      if (s) {
+        this.notifyRestored(sessionId, s.ctx)
+        return s.ctx
+      }
     }
 
     // Try to reconnect to an existing container (e.g., after a backend restart
@@ -209,6 +248,28 @@ export class SandboxOrchestrator {
     if (reconnected) return reconnected
 
     return this.startSession(sessionId)
+  }
+
+  /**
+   * If the session's running container was created from an image other than
+   * the current sandbox image, hibernate it so the next restore uses the
+   * current one. Best effort: a workspace over the snapshot cap stays put.
+   */
+  private async migrateIfStale(sessionId: string): Promise<void> {
+    if (!this.hibernator) return
+    let info: Docker.ContainerInspectInfo
+    let currentImageId: string
+    try {
+      info = await this.docker.getContainer(`sgent-${sessionId}`).inspect()
+      if (info.State.Status !== 'running') return
+      currentImageId = (await this.docker.getImage(this.image).inspect()).Id
+    } catch {
+      return // no container, or the image is unknown locally
+    }
+    if (info.Image === currentImageId) return
+    console.log(`[orchestrator] session ${sessionId} runs an outdated sandbox image; migrating its workspace`)
+    const res = await this.hibernator.hibernate(sessionId, info.Id)
+    if (!res.ok) console.warn(`[orchestrator] migration of ${sessionId} skipped: ${res.reason}`)
   }
 
   /**

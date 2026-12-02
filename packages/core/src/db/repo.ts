@@ -21,6 +21,22 @@ export interface SessionState {
   // Container ports that have active preview routes in Caddy. Persisted so
   // routes can be replayed after a backend restart that preserves the container.
   previewPorts?: number[]
+  // Dev servers that should be running. Lets the backend re-adopt a live one
+  // after a restart (pid/ptyId) and start them again after a hibernation
+  // restore. Added when a server is up; removed when stopped or given up on.
+  devServers?: PersistedDevServer[]
+}
+
+export interface PersistedDevServer {
+  name: string
+  command: string
+  cwd?: string
+  /** Port hint originally passed to start_dev_server. */
+  port?: number
+  /** Last live instance. */
+  pid: number
+  ptyId: string
+  livePort: number
 }
 
 export interface ProjectRow {

@@ -5,12 +5,78 @@
 
 import { previewHostname } from '@sgent/core'
 
-export const CADDY_ADMIN_PORT = 2019
-export const CADDY_HTTP_PORT = 8080
+/**
+ * Caddy admin endpoint. `CADDY_ADMIN_URL` (documented in .env.example; e.g. a
+ * Compose sidecar at http://caddy:2019) overrides http://127.0.0.1:2019.
+ * `listen` is what Caddy binds; `url` is what the backend calls.
+ */
+export function adminFromEnv(raw: string | undefined): { url: string; listen: string } {
+  let u: URL
+  try {
+    u = new URL(raw?.trim() || 'http://127.0.0.1:2019')
+  } catch {
+    u = new URL('http://127.0.0.1:2019')
+  }
+  // Keep the admin API on loopback for the default host name.
+  const host = u.hostname === 'localhost' ? '127.0.0.1' : u.hostname
+  const listen = `${host}:${u.port || '2019'}`
+  return { listen, url: `http://${listen}` }
+}
+
+export const CADDY_ADMIN = adminFromEnv(process.env['CADDY_ADMIN_URL'])
+export const CADDY_ADMIN_PORT = Number(CADDY_ADMIN.listen.slice(CADDY_ADMIN.listen.lastIndexOf(':') + 1))
+/** Preview listener port. `CADDY_HTTP_PORT` (documented in .env.example) overrides 8080. */
+export const CADDY_HTTP_PORT = httpPortFromEnv(process.env['CADDY_HTTP_PORT'])
 export const CADDY_SERVER_NAME = 'sgent_previews'
+export const FALLBACK_ROUTE_ID = 'sgent_fallback'
+
+export function httpPortFromEnv(raw: string | undefined): number {
+  const n = raw === undefined || raw.trim() === '' ? NaN : Number(raw)
+  return Number.isInteger(n) && n > 0 && n < 65536 ? n : 8080
+}
+
+function page(title: string, body: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>`
+    + '<style>body{font:15px/1.5 system-ui,sans-serif;color:#ddd;background:#111;display:grid;place-items:center;min-height:90vh;margin:0}'
+    + 'main{max-width:30em;padding:2em;text-align:center}h1{font-size:1.1em;color:#fff}</style></head>'
+    + `<body><main><h1>${title}</h1><p>${body}</p></main></body></html>`
+}
+
+const HTML = { 'Content-Type': ['text/html; charset=utf-8'] }
 
 /**
- * Base Caddy config: one HTTP server on CADDY_HTTP_PORT with no routes yet.
+ * Last route: a preview address with no live route. Without it Caddy answers
+ * an empty 200, which the preview pane shows as a blank page.
+ */
+export function fallbackRoute(): Record<string, unknown> {
+  return {
+    '@id': FALLBACK_ROUTE_ID,
+    handle: [{
+      handler: 'static_response',
+      status_code: 404,
+      headers: HTML,
+      body: page('No preview is running here', 'This session has no dev server running on this port. Ask the agent to start the dev server again.'),
+    }],
+  }
+}
+
+/** Error page, mostly for a route whose dev server stopped answering (502). */
+export function errorRoute(): Record<string, unknown> {
+  return {
+    handle: [{
+      handler: 'static_response',
+      status_code: '{http.error.status_code}',
+      headers: HTML,
+      body: page(
+        'The dev server isn’t responding',
+        'It may have stopped, or still be starting. Reload in a moment, or ask the agent to restart it. (Error {http.error.status_code})',
+      ),
+    }],
+  }
+}
+
+/**
+ * Base Caddy config: one HTTP server on CADDY_HTTP_PORT with only the 404 fallback.
  * Routes get appended/removed via the admin API as sessions emit
  * preview:available / preview:unavailable events.
  *
@@ -20,14 +86,21 @@ export const CADDY_SERVER_NAME = 'sgent_previews'
 export function baseConfig(): Record<string, unknown> {
   return {
     admin: {
-      listen: `127.0.0.1:${CADDY_ADMIN_PORT}`,
+      listen: CADDY_ADMIN.listen,
     },
     apps: {
       http: {
+        // Per-host request counters on the admin API's /metrics: the backend
+        // never sees preview traffic, so it reads these to count it as
+        // session activity. Preview hosts only match catch-all-style host
+        // routes, so they must be observed explicitly (else labelled _other).
+        metrics: { per_host: true, observe_catchall_hosts: true },
         servers: {
           [CADDY_SERVER_NAME]: {
             listen: [`:${CADDY_HTTP_PORT}`],
-            routes: [],
+            // Preview routes are inserted at index 0, so this stays last.
+            routes: [fallbackRoute()],
+            errors: { routes: [errorRoute()] },
             // Preview routes match on hostnames, which would otherwise make
             // Caddy provision certificates and serve TLS on this plain-HTTP port.
             automatic_https: { disable: true },

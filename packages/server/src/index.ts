@@ -10,6 +10,7 @@ import {
 } from '@sgent/core'
 import { createApp } from './app.js'
 import { resolveAuth } from './auth.js'
+import { watchPreviewActivity } from './caddy/activity.js'
 import { CaddyManager } from './caddy/manager.js'
 import { SessionManager } from './sessions/manager.js'
 import { SessionFanout } from './ws/fanout.js'
@@ -124,6 +125,13 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
 
   // Previews whose containers survived this restart need their routes and UI
   // state back; that needs both the hibernator (tracking) and Caddy (routes).
+  // Preview traffic bypasses the backend; count it as activity so a session
+  // someone is using through its preview isn't hibernated.
+  const previewActivity = watchPreviewActivity({
+    fetchMetrics: () => caddy.metrics(),
+    onActive: (sessionId) => orchestrator.trackActivity(sessionId),
+  })
+
   void Promise.all([sandboxReady, caddyReady])
     .then(() => manager.restorePreviews())
     .catch((err) => console.warn('[startup] preview restore failed:', err instanceof Error ? err.message : err))
@@ -131,6 +139,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   return {
     port,
     close: async () => {
+      previewActivity.stop()
       await new Promise<void>((resolve) => httpServer.close(() => resolve()))
       await manager.shutdown()
       await orchestrator.shutdown()

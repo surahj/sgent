@@ -4,9 +4,34 @@ import {
   CADDY_ADMIN_PORT,
   CADDY_HTTP_PORT,
   CADDY_SERVER_NAME,
+  errorRoute,
+  FALLBACK_ROUTE_ID,
+  fallbackRoute,
+  httpPortFromEnv,
+  adminFromEnv,
   previewRoute,
   routeId,
 } from '../templates.js'
+
+describe('httpPortFromEnv', () => {
+  it('reads CADDY_HTTP_PORT and falls back to 8080 for missing or invalid values', () => {
+    expect(httpPortFromEnv('9090')).toBe(9090)
+    expect(httpPortFromEnv(undefined)).toBe(8080)
+    expect(httpPortFromEnv('')).toBe(8080)
+    expect(httpPortFromEnv('abc')).toBe(8080)
+    expect(httpPortFromEnv('70000')).toBe(8080)
+    expect(httpPortFromEnv('80.5')).toBe(8080)
+  })
+})
+
+describe('adminFromEnv', () => {
+  it('defaults to loopback 2019 and honours CADDY_ADMIN_URL', () => {
+    expect(adminFromEnv(undefined)).toEqual({ url: 'http://127.0.0.1:2019', listen: '127.0.0.1:2019' })
+    expect(adminFromEnv('http://localhost:2020')).toEqual({ url: 'http://127.0.0.1:2020', listen: '127.0.0.1:2020' })
+    expect(adminFromEnv('http://caddy:2019/')).toEqual({ url: 'http://caddy:2019', listen: 'caddy:2019' })
+    expect(adminFromEnv('not a url')).toEqual({ url: 'http://127.0.0.1:2019', listen: '127.0.0.1:2019' })
+  })
+})
 
 describe('routeId', () => {
   it('encodes session + port deterministically', () => {
@@ -25,14 +50,35 @@ describe('baseConfig', () => {
     expect(cfg.admin.listen).toBe(`127.0.0.1:${CADDY_ADMIN_PORT}`)
   })
 
-  it('declares the sgent HTTP server with no routes initially', () => {
+  it('declares the sgent HTTP server with only the 404 fallback route', () => {
     const cfg = baseConfig() as {
-      apps: { http: { servers: Record<string, { listen: string[]; routes: unknown[] }> } }
+      apps: { http: { servers: Record<string, { listen: string[]; routes: Array<Record<string, unknown>> }> } }
     }
     const server = cfg.apps.http.servers[CADDY_SERVER_NAME]
     expect(server).toBeDefined()
     expect(server.listen).toEqual([`:${CADDY_HTTP_PORT}`])
-    expect(server.routes).toEqual([])
+    // An unknown preview address used to get an empty 200 (a blank pane).
+    expect(server.routes).toEqual([fallbackRoute()])
+    expect(server.routes[0]!['@id']).toBe(FALLBACK_ROUTE_ID)
+    expect(server.routes[0]!['match']).toBeUndefined() // matches everything
+    const handler = (server.routes[0]!['handle'] as Array<Record<string, unknown>>)[0]!
+    expect(handler['status_code']).toBe(404)
+    expect(String(handler['body'])).toContain('No preview is running here')
+  })
+
+  it('serves an error page (not a blank 502) when a dev server stops answering', () => {
+    const cfg = baseConfig() as {
+      apps: { http: { servers: Record<string, { errors: { routes: unknown[] } }> } }
+    }
+    expect(cfg.apps.http.servers[CADDY_SERVER_NAME]!.errors.routes).toEqual([errorRoute()])
+    const handler = (errorRoute()['handle'] as Array<Record<string, unknown>>)[0]!
+    expect(handler['status_code']).toBe('{http.error.status_code}')
+    expect(String(handler['body'])).toContain('isn’t responding')
+  })
+
+  it('exposes per-host request counters, including catch-all preview hosts', () => {
+    const cfg = baseConfig() as { apps: { http: { metrics: Record<string, boolean> } } }
+    expect(cfg.apps.http.metrics).toEqual({ per_host: true, observe_catchall_hosts: true })
   })
 
   it('disables automatic HTTPS so host-matched routes stay plain HTTP', () => {

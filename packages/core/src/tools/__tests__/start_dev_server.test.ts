@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import type { SandboxContext, SandboxPtyEvent } from '../../types.js'
 import { createProcessManager } from '../../sandbox/process_manager.js'
-import { detectPortFromLine, startDevServerTool } from '../start_dev_server.js'
+import { adoptDevServer, detectPortFromLine, startDevServerTool } from '../start_dev_server.js'
 
 function makeCtx(overrides: Partial<SandboxContext> = {}): SandboxContext {
   return {
@@ -21,7 +21,8 @@ function makeMockRpc(opts: {
   let eventsEmitted = false
 
   return {
-    call: async (_tool: string, _input: unknown) => {
+    call: async (tool: string, _input: unknown) => {
+      if (tool === 'run_command') return { ok: true, value: { exitCode: 0 } } // port probe: listening
       if (opts.startResult) return { ok: true, value: opts.startResult }
       return { ok: false, error: 'RPC failed' }
     },
@@ -175,7 +176,8 @@ describe('start_dev_server tool', () => {
         for (const h of [...handlers]) h({ kind: 'pty:exit', ptyId, exitCode: 1, signal: null })
       },
       rpc: {
-        call: async () => {
+        call: async (tool: string) => {
+          if (tool === 'run_command') return { ok: true, value: { exitCode: 0 } } // port probe
           starts++
           return startOk(starts)
             ? { ok: true, value: { ptyId: `pty${starts}`, pid: starts } }
@@ -186,7 +188,8 @@ describe('start_dev_server tool', () => {
       },
     }
   }
-  const flush = () => new Promise((r) => setTimeout(r, 0))
+  // A restart includes an async port probe.
+  const flush = () => new Promise((r) => setTimeout(r, 20))
   const unavailable = (evs: unknown[]) =>
     evs.filter((e) => (e as { type: string }).type === 'preview:unavailable') as Array<{ port: number; reason: string }>
 
@@ -206,7 +209,8 @@ describe('start_dev_server tool', () => {
     }
     expect(r.starts()).toBe(3) // initial + 2 restarts
     expect(unavailable(events)).toEqual([{ type: 'preview:unavailable', sessionId: 's', port: 3000, reason: 'crashed' } as never])
-    expect(pm.get('web')?.status).toBe('crashed')
+    // 'stopped', not 'crashed': it must not be restarted after a hibernation restore.
+    expect(pm.get('web')?.status).toBe('stopped')
   })
 
   it('emits preview:unavailable(crashed) when the restart RPC fails', async () => {
@@ -234,6 +238,122 @@ describe('start_dev_server tool', () => {
     await flush()
     expect(unavailable(events)).toHaveLength(0)
     expect(pm.get('web')?.status).toBe('running')
+  })
+
+  // A port hint used to be trusted at once: the preview was announced before
+  // the server listened, so the pane loaded a 502.
+  it('with a port hint, waits until the port accepts connections', async () => {
+    const pm = createProcessManager()
+    const events: unknown[] = []
+    let probes = 0
+    const rpc = {
+      call: async (tool: string) => {
+        if (tool === 'run_command') return { ok: true, value: { exitCode: ++probes >= 3 ? 0 : 1 } }
+        return { ok: true, value: { ptyId: 'pty1', pid: 5 } }
+      },
+      onPtyEvent: () => () => {},
+      close: () => {},
+    }
+    const result = await startDevServerTool.call(
+      { name: 'web', command: 'npm run dev', port: 3000 },
+      makeCtx({ rpcClient: rpc, processManager: pm, sessionId: 's', emitEvent: (e) => events.push(e) }),
+    )
+    expect(result.ok).toBe(true)
+    expect(probes).toBe(3)
+    expect(events).toHaveLength(1)
+  })
+
+  it('with a port hint, still fails fast (with output) if the server exits', async () => {
+    const pm = createProcessManager()
+    let handler: ((ev: SandboxPtyEvent) => void) | null = null
+    const rpc = {
+      call: async (tool: string) =>
+        tool === 'run_command' ? { ok: true, value: { exitCode: 1 } } : { ok: true, value: { ptyId: 'pty1', pid: 5 } },
+      onPtyEvent: (cb: (ev: SandboxPtyEvent) => void) => {
+        handler = cb
+        setTimeout(() => {
+          handler?.({ kind: 'pty:output', ptyId: 'pty1', data: 'Error: listen EADDRINUSE: address already in use :::3000' })
+          handler?.({ kind: 'pty:exit', ptyId: 'pty1', exitCode: 1, signal: null })
+        }, 20)
+        return () => { handler = null }
+      },
+      close: () => {},
+    }
+    const started = Date.now()
+    const result = await startDevServerTool.call({ name: 'web', command: 'node app.js', port: 3000 }, makeCtx({ rpcClient: rpc, processManager: pm }))
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('EADDRINUSE')
+    expect(Date.now() - started).toBeLessThan(2_000)
+  })
+
+  // Failures used to report only the exit code, so the agent couldn't see why.
+  it('includes the server output (without escape codes) when it exits early', async () => {
+    const pm = createProcessManager()
+    const rpc = makeMockRpc({
+      startResult: { ptyId: 'pty1', pid: 10 },
+      emitEvents: (emit) => {
+        emit({ kind: 'pty:output', ptyId: 'pty1', data: '\x1b[31mError: Cannot find module \'express\'\x1b[0m\r\n' })
+        emit({ kind: 'pty:exit', ptyId: 'pty1', exitCode: 1, signal: null })
+      },
+    })
+    const result = await startDevServerTool.call({ name: 'server', command: 'node app.js' }, makeCtx({ rpcClient: rpc, processManager: pm }))
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('exited (code 1)')
+    expect(result.error).toContain("Last output:\nError: Cannot find module 'express'")
+    expect(result.error).not.toContain('\x1b')
+  })
+
+  it('says so when a failed server printed nothing', async () => {
+    const pm = createProcessManager()
+    const rpc = makeMockRpc({
+      startResult: { ptyId: 'pty1', pid: 10 },
+      emitEvents: (emit) => emit({ kind: 'pty:exit', ptyId: 'pty1', exitCode: 127, signal: null }),
+    })
+    const result = await startDevServerTool.call({ name: 'server', command: 'nope' }, makeCtx({ rpcClient: rpc, processManager: pm }))
+    expect(result.error).toContain('(no output)')
+  })
+
+  it('keeps only the tail of long output', async () => {
+    const pm = createProcessManager()
+    const rpc = makeMockRpc({
+      startResult: { ptyId: 'pty1', pid: 10 },
+      emitEvents: (emit) => {
+        emit({ kind: 'pty:output', ptyId: 'pty1', data: 'x'.repeat(20_000) + 'THE-END' })
+        emit({ kind: 'pty:exit', ptyId: 'pty1', exitCode: 1, signal: null })
+      },
+    })
+    const result = await startDevServerTool.call({ name: 'server', command: 'spam' }, makeCtx({ rpcClient: rpc, processManager: pm }))
+    expect(result.error!.length).toBeLessThan(2_200)
+    expect(result.error!.endsWith('THE-END')).toBe(true)
+  })
+
+  it('records the spec so the server can be started again', async () => {
+    const pm = createProcessManager()
+    await startDevServerTool.call(
+      { name: 'web', command: 'npm run dev', cwd: '/workspace/app', port: 3000 },
+      makeCtx({ rpcClient: makeMockRpc({ startResult: { ptyId: 'pty1', pid: 7 } }), processManager: pm }),
+    )
+    expect(pm.get('web')?.spec).toEqual({ command: 'npm run dev', cwd: '/workspace/app', port: 3000 })
+  })
+
+  // After a backend restart the sandbox keeps the PTY running and streams its
+  // events to the new connection; adoption must resume crash restarts too.
+  it('adoptDevServer registers a live server, announces it and restarts it on crash', async () => {
+    const pm = createProcessManager()
+    const events: unknown[] = []
+    const r = crashingRpc(() => true)
+    adoptDevServer(
+      makeCtx({ rpcClient: r.rpc, processManager: pm, sessionId: 's', emitEvent: (e) => events.push(e) }),
+      'web',
+      { command: 'npm run dev', port: 3000 },
+      { pid: 24, ptyId: 'old-pty', port: 3000 },
+    )
+    expect(pm.get('web')).toMatchObject({ pid: 24, ptyId: 'old-pty', port: 3000, status: 'running' })
+    expect(events).toEqual([{ type: 'preview:available', sessionId: 's', port: 3000, url: 'http://s-3000.preview.localhost:8080/' }])
+    r.exit('old-pty')
+    await flush()
+    expect(r.starts()).toBe(1)
+    expect(pm.get('web')).toMatchObject({ ptyId: 'pty1', status: 'running' })
   })
 
   it('returns error when RPC start_dev_server call fails', async () => {

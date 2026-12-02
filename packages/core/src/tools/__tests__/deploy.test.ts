@@ -1,5 +1,5 @@
-import { describe, test, expect } from 'bun:test'
-import { validateProjectName, parseDeployUrl, deployTool } from '../deploy.js'
+import { afterAll, beforeAll, describe, test, expect } from 'bun:test'
+import { validateProjectName, parseDeployUrl, deployTool, deployTiming } from '../deploy.js'
 import type { SandboxContext, ToolResult } from '../../types.js'
 
 // ── validateProjectName ───────────────────────────────────────────────────────
@@ -249,5 +249,97 @@ describe('deployTool.call', () => {
     const result = await deployTool.call({ projectPath: 'dist', projectName: 'my-app' }, ctx)
     expect(result.ok).toBe(false)
     expect(result.error).toMatch(/authentication failed/i)
+  })
+})
+
+// ── Production URL, project-create retries ───────────────────────────────────
+
+describe('deployTool URLs and create retries', () => {
+  type Reply = ToolResult<unknown>
+  const okRun = (stdout = ''): Reply => ({ ok: true, value: { exitCode: 0, stdout, stderr: '', truncated: false } })
+  // The real run_command shape for a non-zero exit.
+  const failRun = (stderr: string): Reply => ({ ok: false, error: `Exit code 1: ${stderr}` })
+  const NOT_FOUND = failRun('Project not found. The specified project name does not match any of your existing projects.')
+  const CF_UNKNOWN = failRun(
+    '\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m A request to the Cloudflare API (/accounts/x/pages/projects) failed.\n\n'
+    + '  An unknown error occurred. Contact your account team or Cloudflare support. [code: 8000000]',
+  )
+
+  function rpc(opts: { deploy: Reply[]; create?: Reply[] }) {
+    const counts = { deploy: 0, create: 0 }
+    const client: SandboxContext['rpcClient'] = {
+      call: async <T>(_tool: string, input: unknown): Promise<ToolResult<T>> => {
+        const cmd = (input as { command?: string }).command ?? ''
+        if (cmd.startsWith('printenv') || cmd === 'wrangler --version') return okRun('x') as ToolResult<T>
+        if (cmd.includes('pages project create')) {
+          const r = opts.create?.[Math.min(counts.create, (opts.create?.length ?? 1) - 1)] ?? okRun()
+          counts.create++
+          return r as ToolResult<T>
+        }
+        if (cmd.includes('pages deploy')) {
+          const r = opts.deploy[Math.min(counts.deploy, opts.deploy.length - 1)]!
+          counts.deploy++
+          return r as ToolResult<T>
+        }
+        return { ok: false, error: `unmocked: ${cmd}` }
+      },
+      onPtyEvent: () => () => {},
+      close: () => {},
+    }
+    return { client, counts }
+  }
+
+  const delays = deployTiming.createRetryDelaysMs
+  beforeAll(() => { deployTiming.createRetryDelaysMs = [0, 0] })
+  afterAll(() => { deployTiming.createRetryDelaysMs = delays })
+
+  const HASH = okRun('✨ Deployment complete! Take a peek over at https://4f2a9c1e.shop.pages.dev')
+
+  test('returns the project address as url and keeps the deployment hash URL', async () => {
+    const emitted: unknown[] = []
+    const { client } = rpc({ deploy: [HASH] })
+    const result = await deployTool.call({ projectPath: 'dist', projectName: 'shop' }, makeCtx({ rpcClient: client, emitEvent: (e) => emitted.push(e) }))
+    expect(result).toEqual({ ok: true, value: { url: 'https://shop.pages.dev', deploymentUrl: 'https://4f2a9c1e.shop.pages.dev', projectName: 'shop' } })
+    expect(emitted).toEqual([{ type: 'deploy:done', url: 'https://shop.pages.dev', projectName: 'shop' }])
+  })
+
+  test('uses the branch alias when main is not the production branch', async () => {
+    const out = okRun('✨ Deployment complete! Take a peek over at https://4f2a9c1e.shop.pages.dev\n✨ Deployment alias URL: https://main.shop.pages.dev')
+    const { client } = rpc({ deploy: [out] })
+    const result = await deployTool.call({ projectPath: 'dist', projectName: 'shop' }, makeCtx({ rpcClient: client }))
+    expect((result as { value: { url: string } }).value.url).toBe('https://main.shop.pages.dev')
+  })
+
+  test('retries a transient project-create failure, then deploys', async () => {
+    const { client, counts } = rpc({ deploy: [NOT_FOUND, HASH], create: [CF_UNKNOWN, okRun('created')] })
+    const result = await deployTool.call({ projectPath: 'dist', projectName: 'shop' }, makeCtx({ rpcClient: client }))
+    expect(result.ok).toBe(true)
+    expect(counts).toEqual({ deploy: 2, create: 2 })
+  })
+
+  test('treats "already exists" on a retry as created (the failed attempt went through)', async () => {
+    const exists = failRun('A project with this name already exists. Choose a different project name. [code: 8000002]')
+    const { client, counts } = rpc({ deploy: [NOT_FOUND, HASH], create: [CF_UNKNOWN, exists] })
+    const result = await deployTool.call({ projectPath: 'dist', projectName: 'shop' }, makeCtx({ rpcClient: client }))
+    expect(result.ok).toBe(true)
+    expect(counts.create).toBe(2)
+  })
+
+  test('gives up after three transient failures, with a clean message', async () => {
+    const { client, counts } = rpc({ deploy: [NOT_FOUND], create: [CF_UNKNOWN] })
+    const result = await deployTool.call({ projectPath: 'dist', projectName: 'shop' }, makeCtx({ rpcClient: client }))
+    expect(result.ok).toBe(false)
+    expect(counts.create).toBe(3)
+    expect(result.error).toContain('(after 3 attempts)')
+    expect(result.error).toContain('[code: 8000000]')
+    expect(result.error).not.toContain('\x1b')
+  })
+
+  test('does not retry a permanent failure', async () => {
+    const { client, counts } = rpc({ deploy: [NOT_FOUND], create: [failRun('Authentication error [code: 10000]')] })
+    const result = await deployTool.call({ projectPath: 'dist', projectName: 'shop' }, makeCtx({ rpcClient: client }))
+    expect(result.ok).toBe(false)
+    expect(counts.create).toBe(1)
+    expect(result.error).toContain('Authentication error')
   })
 })

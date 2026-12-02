@@ -10,6 +10,9 @@ interface ActivePty {
 /**
  * Routes PTY control messages between browser WebSocket clients and the
  * sandbox RPC agent. Each session can have multiple concurrent PTYs.
+ *
+ * Terminal use counts as session activity: someone typing (or watching a
+ * long build) in the terminal must not have the container hibernated away.
  */
 export class PtyRelay {
   // sessionId → ptyId → unsubscribe fn
@@ -31,6 +34,7 @@ export class PtyRelay {
       return
     }
 
+    this.orchestrator.trackActivity(sessionId)
     // Subscribe to PTY events from the sandbox for this ptyId
     const unsubscribe = rpc.onPtyEvent((ev: PtyEvent) => {
       if (ev.ptyId !== ptyId) return
@@ -39,6 +43,7 @@ export class PtyRelay {
           this.fanout.publish(sessionId, { type: 'pty:opened', ptyId: ev.ptyId, pid: ev.pid })
           return
         case 'pty:output':
+          this.orchestrator.trackActivity(sessionId)
           this.fanout.publish(sessionId, { type: 'pty:output', ptyId: ev.ptyId, data: ev.data })
           return
         case 'pty:exit':
@@ -65,12 +70,14 @@ export class PtyRelay {
   input(sessionId: string, ptyId: string, data: string): void {
     const rpc = this.getRpcForPty(sessionId, ptyId)
     if (!rpc) return
+    this.orchestrator.trackActivity(sessionId)
     rpc.ptySend({ kind: 'pty:input', ptyId, data })
   }
 
   resize(sessionId: string, ptyId: string, cols: number, rows: number): void {
     const rpc = this.getRpcForPty(sessionId, ptyId)
     if (!rpc) return
+    this.orchestrator.trackActivity(sessionId)
     rpc.ptySend({ kind: 'pty:resize', ptyId, cols, rows })
   }
 

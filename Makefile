@@ -1,5 +1,12 @@
 ROOT := $(abspath .)
 
+# Ports: the environment wins, then .env, then the defaults — the same
+# precedence the backend (PORT) and Vite (WEB_PORT) use.
+env_value = $(shell sed -n 's/^$(1)=//p' $(ROOT)/.env 2>/dev/null | tail -1)
+PORT ?= $(or $(call env_value,PORT),8787)
+WEB_PORT ?= $(or $(call env_value,WEB_PORT),5173)
+export WEB_PORT
+
 .DEFAULT_GOAL := help
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -46,7 +53,7 @@ build-sandbox: ## (Re)build the sandbox Docker image
 	@printf "  $(GREEN)sgent-sandbox:local ready$(RESET)\n"
 
 # ── Dev ────────────────────────────────────────────────────────────────────────
-dev: ## Start backend (:8787) + frontend (:5173)
+dev: ## Start backend (:$$PORT, default 8787) + frontend (:$$WEB_PORT, default 5173)
 	@if [ -f .dev.pids ]; then \
 		printf "$(YELLOW)Sgent already running$(RESET) — run $(CYAN)make stop$(RESET) first.\n"; exit 1; \
 	fi
@@ -62,9 +69,9 @@ dev: ## Start backend (:8787) + frontend (:5173)
 	@( cd packages/server && \
 	   node --env-file=$(ROOT)/.env --watch --import tsx src/index.ts \
 	   >> $(ROOT)/logs/server.log 2>&1 ) & echo $$! > .dev.pids
-	@printf "  waiting for backend (:8787)"
+	@printf "  waiting for backend (:$(PORT))"
 	@for i in $$(seq 1 60); do \
-		if curl -fsS http://localhost:8787/api/health >/dev/null 2>&1; then \
+		if curl -fsS http://localhost:$(PORT)/api/health >/dev/null 2>&1; then \
 			printf " $(GREEN)ready$(RESET)\n"; break; \
 		fi; \
 		if [ "$$i" = "60" ]; then \
@@ -75,9 +82,9 @@ dev: ## Start backend (:8787) + frontend (:5173)
 	@( cd packages/web && \
 	   ./node_modules/.bin/vite \
 	   >> $(ROOT)/logs/web.log 2>&1 ) & echo $$! >> .dev.pids
-	@printf "  waiting for frontend (:5173)"
+	@printf "  waiting for frontend (:$(WEB_PORT))"
 	@for i in $$(seq 1 30); do \
-		if curl -fsS http://localhost:5173 >/dev/null 2>&1; then \
+		if curl -fsS http://localhost:$(WEB_PORT) >/dev/null 2>&1; then \
 			printf " $(GREEN)ready$(RESET)\n"; break; \
 		fi; \
 		if [ "$$i" = "30" ]; then \
@@ -86,8 +93,8 @@ dev: ## Start backend (:8787) + frontend (:5173)
 		printf "."; sleep 0.5; \
 	done
 	@printf "\n$(GREEN)$(BOLD)Sgent is running$(RESET)\n"
-	@printf "  App      → $(CYAN)http://localhost:5173$(RESET)\n"
-	@printf "  API      → $(CYAN)http://localhost:8787$(RESET)\n"
+	@printf "  App      → $(CYAN)http://localhost:$(WEB_PORT)$(RESET)\n"
+	@printf "  API      → $(CYAN)http://localhost:$(PORT)$(RESET)\n"
 	@printf "\n"
 	@printf "  Logs     → $(CYAN)make logs$(RESET)  (or tail -f logs/server.log)\n"
 	@printf "  Stop     → $(CYAN)make stop$(RESET)\n\n"

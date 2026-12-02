@@ -1,6 +1,7 @@
 import { createWriteStream, createReadStream, existsSync, statSync, unlinkSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { createGzip } from 'node:zlib'
 import Docker from 'dockerode'
 import type { SessionRepo } from '../db/repo.js'
 
@@ -9,6 +10,7 @@ export interface HibernatorOptions {
   repo: SessionRepo
   idleMs: number
   snapshotDir: string
+  /** Cap on the compressed snapshot. */
   maxSnapshotBytes: number
   /** Called after a session is successfully hibernated (container killed). */
   onHibernated?: (sessionId: string) => void
@@ -85,7 +87,12 @@ export class Hibernator {
       return { ok: false, reason: `getArchive failed: ${err instanceof Error ? err.message : String(err)}` }
     }
 
-    // Write to disk, enforcing the size cap
+    // gzip, then write to disk, enforcing the cap on compressed bytes. Raw
+    // tar made any JS project (node_modules: 350–520 MB seen) exceed the old
+    // 100 MB cap, so those sessions never hibernated — or moved off an
+    // outdated sandbox image. Level 1 shrinks node_modules ~3× at low CPU
+    // cost; Docker's putArchive accepts gzipped tar, and still takes the
+    // uncompressed snapshots written before this.
     let bytesWritten = 0
     const cap = this.opts.maxSnapshotBytes
     let capExceeded = false
@@ -94,6 +101,7 @@ export class Hibernator {
     try {
       await pipeline(
         archiveStream,
+        createGzip({ level: 1 }),
         async function* (source) {
           for await (const chunk of source as AsyncIterable<Buffer>) {
             bytesWritten += chunk.length
@@ -123,7 +131,7 @@ export class Hibernator {
     }
 
     // Persist the snapshot path then kill the container
-    this.opts.repo.setSnapshotPath(sessionId, snapPath)
+    this.opts.repo.setSnapshotPath(sessionId, snapPath, Date.now())
     this.opts.repo.setStatus(sessionId, 'hibernated')
 
     try {
@@ -186,6 +194,10 @@ export class Hibernator {
     this.opts.repo.setSnapshotPath(sessionId, null)
     this.opts.repo.setStatus(sessionId, 'idle')
     this.opts.repo.setContainerId(sessionId, containerId)
+    // The live container is the workspace now; a stale snapshot only costs
+    // disk (hundreds of MB for a JS project). The next hibernation writes a new one.
+    snapStream.destroy()
+    try { unlinkSync(snapPath) } catch { /* best effort */ }
 
     // Re-register in idle tracker
     this.track(sessionId, containerId)
@@ -213,7 +225,14 @@ export class Hibernator {
       } catch (err) {
         reason = err instanceof Error ? err.message : String(err)
       }
-      // Failed (typically: workspace over the snapshot cap, e.g. node_modules).
+      // The container is already gone (removed elsewhere, or replaced while
+      // the backend restarted): nothing to snapshot, and retrying can't help.
+      if (/no such container/i.test(reason)) {
+        this.untrack(sessionId)
+        console.warn(`[hibernate] session ${sessionId}: container ${containerId.slice(0, 12)} is gone; no longer tracking it`)
+        continue
+      }
+      // Failed (typically: workspace over the snapshot cap).
       // Retry after another idle period, not on the next 30s tick — each
       // attempt streams up to maxSnapshotBytes of tar out of Docker.
       const entry = this.tracked.get(sessionId)

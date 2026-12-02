@@ -1,4 +1,5 @@
 import {
+  adoptDevServer,
   agentLoop,
   appendUserMessage,
   createProcessManager,
@@ -6,13 +7,16 @@ import {
   DEFAULT_PROJECT_ID,
   defaultSessionState,
   previewUrl,
+  startDevServerTool,
   type AgentEvent,
   type ContentBlock,
   type Db,
   type LLMProvider,
+  type ManagedProcess,
   type Message,
   type MessageRepo,
   type PermissionMode,
+  type PersistedDevServer,
   type ProcessManager,
   type ProjectRepo,
   type PromptResponse,
@@ -131,6 +135,7 @@ export class SessionManager {
   constructor(private readonly opts: SessionManagerOptions) {
     this.serverStartedAt = opts.serverStartedAt ?? Date.now()
     opts.orchestrator.onSessionHibernated((id) => this.onHibernated(id))
+    opts.orchestrator.onSessionRestored((id, ctx) => this.onRestored(id, ctx))
   }
 
   /**
@@ -145,10 +150,15 @@ export class SessionManager {
     const ports = new Set<number>()
     if (ms) {
       ms.ctx = null
-      for (const name of ms.processManager.reconcile()) {
-        const port = ms.processManager.get(name)?.port
-        if (port !== undefined) ports.add(port)
+      for (const proc of ms.processManager.all()) {
+        const live = proc.status === 'running' || proc.status === 'starting'
+        if (live && proc.port !== undefined) ports.add(proc.port)
       }
+      // Its processes died with the container. A fresh registry, not
+      // reconcile(): crash counts carried over would make restored servers
+      // give up after fewer crashes. state.devServers is kept — the restore
+      // starts them again.
+      ms.processManager = this.newProcessManager(id)
       for (const port of ms.state.previewPorts ?? []) ports.add(port)
       if (ms.state.previewPorts?.length) {
         ms.state.previewPorts = []
@@ -230,7 +240,7 @@ export class SessionManager {
       history: [],
       historyEventId: this.opts.fanout.lastEventId(id),
       state,
-      processManager: createProcessManager(),
+      processManager: this.newProcessManager(id),
     }
     this.sessions.set(id, ms)
     this.hydrated.add(id)
@@ -387,13 +397,9 @@ export class SessionManager {
     this.opts.orchestrator.trackActivity(id)
 
     if (!ms.ctx) {
-      // Detect a hibernation→restore: the DB will say 'hibernated' before
-      // ensureContainer brings the container back up. We use the snapshot
-      // BEFORE calling ensureContainer because ensureContainer flips the
-      // status to running.
-      const dbStatusBefore = this.opts.persistence?.sessions.get(id)?.status
+      let ctx: SandboxContext
       try {
-        ms.ctx = this.opts.ctxFactory
+        ctx = this.opts.ctxFactory
           ? await this.opts.ctxFactory(id)
           : await this.opts.orchestrator.ensureContainer(id)
       } catch (err) {
@@ -407,40 +413,19 @@ export class SessionManager {
         })
         return { accepted: true }
       }
-      this.wireCtx(id, ms, ms.ctx)
-      // If we just restored from hibernate, every named process the old
-      // container had running is now dead. Mark them crashed and emit
-      // preview:unavailable for any that had an active port so the UI
-      // (and Caddy) drop the stale preview.
-      if (dbStatusBefore === 'hibernated') {
-        const affected = ms.processManager.reconcile()
-        for (const name of affected) {
-          const proc = ms.processManager.get(name)
-          if (proc?.port !== undefined) {
-            const ev: AgentEvent = {
-              type: 'preview:unavailable',
-              sessionId: id,
-              port: proc.port,
-              reason: 'restored',
-            }
-            this.opts.fanout.publish(id, { type: 'agent', event: ev })
-            void this.opts.caddy?.removeRoute(id, proc.port)
-          }
-        }
-        // Clear persisted preview ports — the container was restored fresh.
-        if (ms.state.previewPorts?.length) {
-          ms.state.previewPorts = []
-          const p = this.opts.persistence
-          if (p) p.sessions.updateState(id, ms.state, ms.lastTurnAt)
-        }
-      } else if (ms.state.previewPorts?.length) {
-        // Container was preserved across a backend restart. Re-register
-        // Caddy routes so the preview URLs start working again.
-        for (const port of ms.state.previewPorts) {
+      // After a hibernation restore, onRestored has attached this ctx already
+      // and is restarting the dev servers. Otherwise the container is either
+      // new or survived a backend restart: adopt the servers still running.
+      if (ms.ctx !== ctx) {
+        void this.attachCtx(id, ms, ctx, 'adopt')
+        // Container preserved across a backend restart: re-register routes
+        // for every saved preview (addRoute is idempotent).
+        for (const port of ms.state.previewPorts ?? []) {
           void this.registerPreviewRoute(id, port)
         }
       }
     }
+    const ctx = ms.ctx!
 
     // Auto-title from first message
     if (ms.title === 'Untitled session' && ms.core.messages.length === 0) {
@@ -456,7 +441,7 @@ export class SessionManager {
     this.markHistory(id, ms)
 
     ms.core.abortController = new AbortController()
-    ms.ctx.abortSignal = ms.core.abortController.signal
+    ctx.abortSignal = ms.core.abortController.signal
 
     void this.runTurn(id, ms)
     return { accepted: true }
@@ -624,7 +609,7 @@ export class SessionManager {
       // content, so the snapshot covers it.
       historyEventId: this.opts.fanout.lastEventId(id),
       state: row.state,
-      processManager: createProcessManager(),
+      processManager: this.newProcessManager(id),
     }
     this.sessions.set(id, ms)
     this.hydrated.add(id)
@@ -672,17 +657,105 @@ export class SessionManager {
     }
   }
 
+  private newProcessManager(id: string): ProcessManager {
+    return createProcessManager((proc) => {
+      const ms = this.sessions.get(id)
+      if (ms) this.recordDevServer(id, ms, proc)
+    })
+  }
+
   /**
-   * After a backend restart, bring back previews whose dev servers kept
-   * running in containers that survived it. Without this the routes (fresh
-   * Caddy) and the UI's preview state (fresh WS buffer) stayed gone until the
-   * next message. Call once the orchestrator and Caddy have booted.
+   * Keep state.devServers in step with the registry: a server is recorded
+   * once it is up and dropped once stopped (abort_process, or crash restarts
+   * given up). Transient states (starting, crashed mid-restart) change nothing.
+   */
+  private recordDevServer(id: string, ms: ManagedSession, proc: ManagedProcess): void {
+    if (!proc.spec) return
+    const list = ms.state.devServers ?? []
+    let next: PersistedDevServer[]
+    if (proc.status === 'running' && proc.ptyId !== undefined && proc.port !== undefined) {
+      const rec: PersistedDevServer = {
+        name: proc.name,
+        command: proc.spec.command,
+        pid: proc.pid,
+        ptyId: proc.ptyId,
+        livePort: proc.port,
+      }
+      if (proc.spec.cwd !== undefined) rec.cwd = proc.spec.cwd
+      if (proc.spec.port !== undefined) rec.port = proc.spec.port
+      next = [...list.filter((d) => d.name !== proc.name), rec]
+    } else if (proc.status === 'stopped' && list.some((d) => d.name === proc.name)) {
+      next = list.filter((d) => d.name !== proc.name)
+    } else {
+      return
+    }
+    ms.state.devServers = next
+    this.opts.persistence?.sessions.updateState(id, ms.state, ms.lastTurnAt)
+  }
+
+  /** A hibernated session was restored into a fresh container. */
+  private onRestored(id: string, ctx: SandboxContext): void {
+    const ms = this.sessions.get(id)
+    // Attach synchronously when cached, so a sendMessage awaiting the same
+    // ensureContainer sees ms.ctx === ctx and doesn't adopt as well.
+    if (ms) {
+      void this.attachCtx(id, ms, ctx, 'restart')
+      return
+    }
+    void this.hydrate(id).then((m) => {
+      if (m && !m.ctx) return this.attachCtx(id, m, ctx, 'restart')
+    })
+  }
+
+  /**
+   * Make `ctx` the session's sandbox and bring its dev servers back:
+   * 'adopt' re-registers ones still running (backend restart) and restarts
+   * the rest; 'restart' starts them all (the container is new).
+   */
+  private attachCtx(id: string, ms: ManagedSession, ctx: SandboxContext, mode: 'adopt' | 'restart'): Promise<void> {
+    if (ms.ctx === ctx) return Promise.resolve()
+    this.wireCtx(id, ms, ctx)
+    ms.ctx = ctx
+    return this.resumeDevServers(id, ms, ctx, mode).catch((err) => {
+      console.warn(`[dev-servers] resume failed for ${id}:`, err instanceof Error ? err.message : err)
+    })
+  }
+
+  private async resumeDevServers(id: string, ms: ManagedSession, ctx: SandboxContext, mode: 'adopt' | 'restart'): Promise<void> {
+    for (const rec of [...(ms.state.devServers ?? [])]) {
+      if (ms.ctx !== ctx) return // hibernated or replaced meanwhile
+      const current = ms.processManager.get(rec.name)
+      if (current && (current.status === 'running' || current.status === 'starting')) continue // agent got there first
+      const spec = { command: rec.command, ...(rec.cwd !== undefined && { cwd: rec.cwd }), ...(rec.port !== undefined && { port: rec.port }) }
+      if (mode === 'adopt' && (await isAlive(ctx, rec.pid, rec.livePort))) {
+        adoptDevServer(ctx, rec.name, spec, { pid: rec.pid, ptyId: rec.ptyId, port: rec.livePort })
+        continue
+      }
+      const res = await startDevServerTool.call({ name: rec.name, ...spec }, ctx)
+      if (res.ok) continue
+      console.warn(`[dev-servers] could not restart "${rec.name}" in ${id}: ${res.error}`)
+      // Don't retry it on every restore — the agent can start it again.
+      ms.state.devServers = (ms.state.devServers ?? []).filter((d) => d.name !== rec.name)
+      this.opts.persistence?.sessions.updateState(id, ms.state, ms.lastTurnAt)
+      if (ms.state.previewPorts?.includes(rec.livePort)) {
+        ctx.emitEvent?.({ type: 'preview:unavailable', sessionId: id, port: rec.livePort, reason: 'crashed' })
+      }
+    }
+  }
+
+  /**
+   * After a backend restart, bring back dev servers and previews that kept
+   * running in containers that survived it. Without this the agent lost
+   * track of them, Caddy (fresh) had no routes and the UI (fresh WS buffer)
+   * no preview until the next message. Call once the orchestrator and Caddy
+   * have booted.
    */
   async restorePreviews(): Promise<void> {
     const p = this.opts.persistence
     if (!p) return
     for (const row of p.sessions.list()) {
-      if (!row.state.previewPorts?.length || row.status === 'hibernated') continue
+      const { previewPorts, devServers } = row.state
+      if (!(previewPorts?.length || devServers?.length) || row.status === 'hibernated') continue
       try {
         await this.restoreSessionPreviews(row.id)
       } catch (err) {
@@ -695,17 +768,24 @@ export class SessionManager {
     const ms = await this.hydrate(id)
     if (!ms || ms.ctx || this.inFlight.has(id)) return
     const ports = [...(ms.state.previewPorts ?? [])]
+    const recorded = new Set((ms.state.devServers ?? []).map((d) => d.livePort))
     const ctx = await this.opts.orchestrator.reconnectExisting(id)
-    // A message attached the container meanwhile; it replays routes itself.
+    // A message attached the container meanwhile; it adopts and replays itself.
     if (ms.ctx || this.inFlight.has(id)) return
     if (!ctx) {
-      // The container is gone (e.g. Docker restarted): nothing is serving.
+      // The container is gone (e.g. Docker restarted): nothing is serving,
+      // and the workspace went with it, so there is nothing to restart.
       for (const port of ports) this.setPreviewPort(id, ms, port, false)
+      if (ms.state.devServers?.length) {
+        ms.state.devServers = []
+        this.opts.persistence?.sessions.updateState(id, ms.state, ms.lastTurnAt)
+      }
       return
     }
-    this.wireCtx(id, ms, ctx)
-    ms.ctx = ctx
+    await this.attachCtx(id, ms, ctx, 'adopt')
+    // Previews with no dev-server record (started before records existed).
     for (const port of ports) {
+      if (recorded.has(port)) continue
       if (!(await isListening(ctx, port))) {
         // Died while the backend was down — nothing watched it then.
         this.setPreviewPort(id, ms, port, false)
@@ -822,6 +902,15 @@ function roleForPersist(role: 'user' | 'assistant', content: ContentBlock[]): 'u
  * from within the container: a host-side probe can't tell, since Docker's
  * port proxy accepts connections even when nothing listens behind it.
  */
+async function isAlive(ctx: SandboxContext, pid: number, port: number): Promise<boolean> {
+  if (ctx.type !== 'sandbox-rpc' || !ctx.rpcClient) return true
+  const res = await ctx.rpcClient.call<{ exitCode: number | null }>('run_command', {
+    command: `kill -0 ${pid} 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null`,
+    timeout: 5_000,
+  })
+  return res.ok && res.value?.exitCode === 0
+}
+
 async function isListening(ctx: SandboxContext, port: number): Promise<boolean> {
   if (ctx.type !== 'sandbox-rpc' || !ctx.rpcClient) return true
   const res = await ctx.rpcClient.call<{ exitCode: number | null }>('run_command', {

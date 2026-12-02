@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { previewUrl } from '../preview-url.js'
-import type { SandboxContext, Tool } from '../types.js'
+import type { DevServerSpec, SandboxContext, Tool } from '../types.js'
 
 const PORT_PATTERNS: RegExp[] = [
   /:(\d{4,5})\b/,
@@ -13,6 +13,9 @@ const PORT_PATTERNS: RegExp[] = [
 
 const PORT_DETECT_TIMEOUT_MS = 30_000
 const MAX_CRASH_RESTARTS = 3
+const PROBE_INTERVAL_MS = 300
+/** Output kept for failure messages — enough for a stack trace's head. */
+const OUTPUT_TAIL_CHARS = 2_000
 
 const schema = z.object({
   name: z.string().min(1).describe('Unique name for this process (reference with abort_process)'),
@@ -27,7 +30,8 @@ type Output = { name: string; port: number; url: string }
 const DESCRIPTION = `Start a long-lived development server inside the sandbox.
 
 Waits up to 30 s for the server to open a port (detected from stdout patterns
-such as ":3000", "listening on 8080", "ready at http://localhost:5173"). Stdout
+such as ":3000", "listening on 8080", "ready at http://localhost:5173", or —
+when \`port\` is given — until that port accepts connections). Stdout
 is streamed to the terminal while waiting so framework errors appear immediately.
 
 Emits a preview:available event that opens the preview pane in the UI.
@@ -61,7 +65,7 @@ export const startDevServerTool: Tool<Input, Output> = {
     }
 
     const { ptyId, pid } = startResult.value
-    ctx.processManager.register(input.name, pid, { ptyId })
+    ctx.processManager.register(input.name, pid, { ptyId, spec: specOf(input) })
 
     const portResult = await waitForPort(ctx, ptyId, input.name, input.port)
     if (!portResult.ok) {
@@ -86,6 +90,53 @@ export const startDevServerTool: Tool<Input, Output> = {
   checkPermissions: () => 'allow',
 }
 
+function specOf(input: Input): DevServerSpec {
+  const spec: DevServerSpec = { command: input.command }
+  if (input.cwd !== undefined) spec.cwd = input.cwd
+  if (input.port !== undefined) spec.port = input.port
+  return spec
+}
+
+/**
+ * Take over a dev server that is already running — after a backend restart,
+ * the sandbox keeps its PTY alive and streams its events to the new RPC
+ * connection. Registers it, announces its preview, and resumes crash restarts.
+ */
+export function adoptDevServer(
+  ctx: SandboxContext,
+  name: string,
+  spec: DevServerSpec,
+  live: { pid: number; ptyId: string; port: number },
+): void {
+  if (!ctx.processManager) return
+  ctx.processManager.register(name, live.pid, { ptyId: live.ptyId, port: live.port, spec })
+  ctx.processManager.updateStatus(name, 'running')
+  const url = buildPreviewUrl(ctx.sessionId, live.port)
+  ctx.emitEvent?.({ type: 'preview:available', sessionId: ctx.sessionId ?? '', port: live.port, url })
+  setupCrashHandler(ctx, { name, ...spec }, live.ptyId)
+}
+
+/** Last lines of PTY output, without terminal escape codes. */
+function tailOf(output: string): string {
+  // eslint-disable-next-line no-control-regex
+  const clean = output.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\r/g, '').trim()
+  return clean.length > OUTPUT_TAIL_CHARS ? `…${clean.slice(-OUTPUT_TAIL_CHARS)}` : clean
+}
+
+function withOutput(message: string, output: string): string {
+  const tail = tailOf(output)
+  return tail ? `${message}. Last output:\n${tail}` : `${message} (no output)`
+}
+
+/** Does something accept connections on `port` inside the sandbox? */
+async function isListening(ctx: SandboxContext, port: number): Promise<boolean> {
+  const res = await ctx.rpcClient!.call<{ exitCode: number | null }>('run_command', {
+    command: `(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null`,
+    timeout: 5_000,
+  })
+  return res.ok && res.value?.exitCode === 0
+}
+
 function buildPreviewUrl(sessionId: string | undefined, port: number): string {
   return sessionId ? previewUrl(sessionId, port) : `http://localhost:${port}/`
 }
@@ -106,19 +157,41 @@ function waitForPort(
   processName: string,
   hintPort?: number,
 ): Promise<{ ok: true; port: number } | { ok: false; error: string }> {
-  if (hintPort !== undefined) {
-    return Promise.resolve({ ok: true, port: hintPort })
-  }
-
   return new Promise((resolve) => {
     let done = false
     let unsub: () => void = () => {}
+    // Failures used to report only the exit code, so the agent couldn't see
+    // why (missing dependency, syntax error, port in use).
+    let output = ''
+
+    // With a port hint, don't trust it blindly: announcing the preview before
+    // the server listens loads the pane into a 502 (most visible when servers
+    // are restarted automatically as a session wakes). Probe until it accepts.
+    if (hintPort !== undefined) {
+      const probe = async () => {
+        while (!done) {
+          if (await isListening(ctx, hintPort)) {
+            if (done) return
+            done = true
+            clearTimeout(timer)
+            unsub()
+            resolve({ ok: true, port: hintPort })
+            return
+          }
+          await new Promise((r) => setTimeout(r, PROBE_INTERVAL_MS))
+        }
+      }
+      setTimeout(() => { void probe() }, 0)
+    }
 
     const timer = setTimeout(() => {
       if (done) return
       done = true
       unsub()
-      resolve({ ok: false, error: `Timed out waiting for "${processName}" to open a port (30 s)` })
+      resolve({
+        ok: false,
+        error: withOutput(`Timed out waiting for "${processName}" to open a port (30 s)`, output),
+      })
     }, PORT_DETECT_TIMEOUT_MS)
 
     unsub = ctx.rpcClient!.onPtyEvent((ev) => {
@@ -130,12 +203,14 @@ function waitForPort(
         unsub()
         resolve({
           ok: false,
-          error: `"${processName}" exited (code ${ev.exitCode ?? ev.signal}) before opening a port`,
+          error: withOutput(`"${processName}" exited (code ${ev.exitCode ?? ev.signal}) before opening a port`, output),
         })
         return
       }
 
       if (ev.kind === 'pty:output') {
+        output = (output + ev.data).slice(-OUTPUT_TAIL_CHARS * 4)
+        if (hintPort !== undefined) return // the probe decides
         const port = detectPortFromLine(ev.data)
         if (port !== undefined) {
           done = true
@@ -167,8 +242,10 @@ function setupCrashHandler(ctx: SandboxContext, input: Input, initialPtyId: stri
     ctx.processManager!.updateStatus(input.name, 'crashed')
 
     // Giving up: tell the UI and Caddy, or the preview URL silently 502s.
+    // 'stopped' also drops it from the servers restarted after a restore.
     const giveUp = () => {
       unsub()
+      ctx.processManager!.updateStatus(input.name, 'stopped')
       if (lastPort !== undefined) {
         ctx.emitEvent?.({ type: 'preview:unavailable', sessionId: ctx.sessionId ?? '', port: lastPort, reason: 'crashed' })
       }
@@ -190,7 +267,7 @@ function setupCrashHandler(ctx: SandboxContext, input: Input, initialPtyId: stri
     }
 
     currentPtyId = startResult.value.ptyId
-    ctx.processManager!.register(input.name, startResult.value.pid, { ptyId: currentPtyId })
+    ctx.processManager!.register(input.name, startResult.value.pid, { ptyId: currentPtyId, spec: specOf(input) })
 
     const portResult = await waitForPort(ctx, currentPtyId, input.name, input.port)
     if (portResult.ok) {

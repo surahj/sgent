@@ -7,10 +7,11 @@
 // locally with no DNS setup because browsers resolve `*.localhost` to loopback;
 // a hosted install points it at a wildcard domain, e.g. https://preview.example.com.
 
-const DEFAULT_BASE_URL = 'http://preview.localhost:8080'
-
 function previewBase(): URL {
-  return new URL(process.env['SGENT_PREVIEW_BASE_URL'] || DEFAULT_BASE_URL)
+  // The default follows CADDY_HTTP_PORT so moving the preview listener
+  // doesn't also require setting SGENT_PREVIEW_BASE_URL.
+  const port = process.env['CADDY_HTTP_PORT']?.trim() || '8080'
+  return new URL(process.env['SGENT_PREVIEW_BASE_URL'] || `http://preview.localhost:${port}`)
 }
 
 /** Hostname a preview is served on (what the reverse proxy matches). */

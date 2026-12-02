@@ -1,9 +1,20 @@
-import type { ManagedProcess, ProcessManager } from '../types.js'
+import type { DevServerSpec, ManagedProcess, ProcessManager } from '../types.js'
 
 export class ProcessManagerImpl implements ProcessManager {
   private processes = new Map<string, ManagedProcess>()
 
-  register(name: string, pid: number, opts?: { port?: number; ptyId?: string }): void {
+  /** `onChange` fires after every status/port change, with the entry. */
+  constructor(private readonly onChange?: (proc: ManagedProcess) => void) {}
+
+  private changed(proc: ManagedProcess): void {
+    try {
+      this.onChange?.(proc)
+    } catch (err) {
+      console.warn('[process-manager] onChange failed:', err instanceof Error ? err.message : err)
+    }
+  }
+
+  register(name: string, pid: number, opts?: { port?: number; ptyId?: string; spec?: DevServerSpec }): void {
     const existing = this.processes.get(name)
     const entry: ManagedProcess = {
       name,
@@ -14,7 +25,10 @@ export class ProcessManagerImpl implements ProcessManager {
     }
     if (opts?.port !== undefined) entry.port = opts.port
     if (opts?.ptyId !== undefined) entry.ptyId = opts.ptyId
+    const spec = opts?.spec ?? existing?.spec
+    if (spec !== undefined) entry.spec = spec
     this.processes.set(name, entry)
+    this.changed(entry)
   }
 
   get(name: string): ManagedProcess | undefined {
@@ -30,12 +44,16 @@ export class ProcessManagerImpl implements ProcessManager {
     if (proc) {
       if (status === 'crashed') proc.crashCount++
       proc.status = status
+      this.changed(proc)
     }
   }
 
   updatePort(name: string, port: number): void {
     const proc = this.processes.get(name)
-    if (proc) proc.port = port
+    if (proc) {
+      proc.port = port
+      this.changed(proc)
+    }
   }
 
   reconcile(): string[] {
@@ -45,12 +63,13 @@ export class ProcessManagerImpl implements ProcessManager {
         proc.crashCount++
         proc.status = 'crashed'
         affected.push(proc.name)
+        this.changed(proc)
       }
     }
     return affected
   }
 }
 
-export function createProcessManager(): ProcessManager {
-  return new ProcessManagerImpl()
+export function createProcessManager(onChange?: (proc: ManagedProcess) => void): ProcessManager {
+  return new ProcessManagerImpl(onChange)
 }

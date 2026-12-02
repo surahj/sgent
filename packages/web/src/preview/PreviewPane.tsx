@@ -119,7 +119,7 @@ function EmptyState() {
         <p>{slept ? 'Preview stopped while the session was idle.' : 'No preview yet.'}</p>
         <p className="text-xs mt-1 text-neutral-600">
           {slept
-            ? 'Your files are saved. Ask the agent to start the dev server again to bring the preview back.'
+            ? 'Your files are saved. The dev server restarts when the session wakes up — this pane updates when it’s back. If it doesn’t come back, ask the agent to start it.'
             : 'Ask the agent to start a dev server — once a port opens, the preview will appear here.'}
         </p>
       </div>

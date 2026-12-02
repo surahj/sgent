@@ -11,17 +11,18 @@ export default defineConfig(({ mode }) => {
   // leaves the proxy pointing at the wrong server whenever PORT is overridden.
   const env = loadEnv(mode, REPO_ROOT, '')
   const api = `localhost:${env['PORT'] || '8787'}`
+  const previews = `localhost:${env['CADDY_HTTP_PORT'] || '8080'}`
 
   return {
     plugins: [react(), tailwindcss()],
     server: {
-      port: 5173,
+      port: Number(env['WEB_PORT'] || 5173),
       proxy: {
         '/api': `http://${api}`,
         '/ws': { target: `ws://${api}`, ws: true },
-        // Preview URLs route through the Sgent-managed Caddy on :8080.
-        // Same-origin via this proxy avoids mixed-content and CORS in dev.
-        '/preview': { target: 'http://localhost:8080', ws: true, changeOrigin: false },
+        // Legacy path-based preview URLs route through the Sgent-managed
+        // Caddy (CADDY_HTTP_PORT, default 8080).
+        '/preview': { target: `http://${previews}`, ws: true, changeOrigin: false },
       },
     },
   }

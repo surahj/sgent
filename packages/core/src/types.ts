@@ -81,6 +81,14 @@ export interface SandboxRpcClient {
 
 // ─── Process Manager ──────────────────────────────────────────────────────────
 
+/** How a dev server was started — enough to start it again. */
+export interface DevServerSpec {
+  command: string
+  cwd?: string
+  /** Port hint the agent passed to start_dev_server (not the detected one). */
+  port?: number
+}
+
 export interface ManagedProcess {
   name: string
   pid: number
@@ -89,10 +97,12 @@ export interface ManagedProcess {
   startedAt: Date
   ptyId?: string
   crashCount: number
+  /** Set for dev servers; lets the backend re-adopt or restart them. */
+  spec?: DevServerSpec
 }
 
 export interface ProcessManager {
-  register(name: string, pid: number, opts?: { port?: number; ptyId?: string }): void
+  register(name: string, pid: number, opts?: { port?: number; ptyId?: string; spec?: DevServerSpec }): void
   get(name: string): ManagedProcess | undefined
   all(): ManagedProcess[]
   updateStatus(name: string, status: ManagedProcess['status']): void

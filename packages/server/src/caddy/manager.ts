@@ -2,14 +2,14 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   baseConfig,
-  CADDY_ADMIN_PORT,
+  CADDY_ADMIN,
   CADDY_HTTP_PORT,
   CADDY_SERVER_NAME,
   previewRoute,
   routeId,
 } from './templates.js'
 
-const ADMIN_URL = `http://127.0.0.1:${CADDY_ADMIN_PORT}`
+const ADMIN_URL = CADDY_ADMIN.url
 const READY_TIMEOUT_MS = 10_000
 const READY_POLL_INTERVAL_MS = 250
 
@@ -17,7 +17,8 @@ const READY_POLL_INTERVAL_MS = 250
 // doesn't set one by default; without this, every admin call 403s with
 // "client is not allowed to access from origin ''". The value must match
 // the auto-derived origins for `admin.listen = 127.0.0.1:2019`.
-const ADMIN_HEADERS = { Origin: `http://127.0.0.1:${CADDY_ADMIN_PORT}` } as const
+// Caddy checks Origin against the admin listen address.
+const ADMIN_HEADERS = { Origin: CADDY_ADMIN.url } as const
 
 /**
  * Stop Caddy instances an earlier backend spawned but never shut down (killed
@@ -301,6 +302,17 @@ export class CaddyManager {
         console.warn(`[caddy] DELETE ${id} threw: ${err instanceof Error ? err.message : err}`)
       }
       return false
+    }
+  }
+
+  /** Prometheus text from the admin API (preview request counters), or null. */
+  async metrics(): Promise<string | null> {
+    if (this.status.kind !== 'ready') return null
+    try {
+      const res = await fetch(`${ADMIN_URL}/metrics`, { headers: ADMIN_HEADERS, signal: AbortSignal.timeout(2000) })
+      return res.ok ? await res.text() : null
+    } catch {
+      return null
     }
   }
 
