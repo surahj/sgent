@@ -6,3 +6,5 @@ packages:
 onlyBuiltDependencies:
   - better-sqlite3
   - esbuild
+  # Linux has no prebuilt binary: it compiles on install (needed by tests that start the RPC agent).
+  - node-pty

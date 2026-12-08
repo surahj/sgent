@@ -32,7 +32,10 @@ RUN apt-get update \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-RUN npm install --no-package-lock --no-audit --no-fund --silent node-pty@^1.0.0
+RUN npm install --no-package-lock --no-audit --no-fund --silent node-pty@^1.0.0 \
+ # Linux loads the module compiled above (build/Release); the prebuilt
+ # binaries for macOS and Windows (~58 MB) are never used.
+ && rm -rf node_modules/node-pty/prebuilds
 
 # ─── Stage 3: runtime ─────────────────────────────────────────────────────────
 # Ubuntu 24.04 + Node 22 + Python 3.12 + build tools — the agent uses these to
@@ -51,7 +54,9 @@ RUN apt-get update \
 # Wrangler CLI for Cloudflare Pages deployments. Install globally as root so
 # the sandbox user can invoke it without npx (which adds ~10 s of download on
 # every deploy). Pin to wrangler@3 for stable Pages API surface.
-RUN npm install -g wrangler@3 --no-audit --no-fund --silent
+RUN npm install -g wrangler@3 --no-audit --no-fund --silent \
+ # The npm cache (~118 MB) would otherwise stay in this layer.
+ && npm cache clean --force
 
 # Non-root user; /workspace is the only writable area for the agent
 RUN useradd -ms /bin/bash sandbox \
