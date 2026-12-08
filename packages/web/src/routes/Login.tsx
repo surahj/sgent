@@ -1,6 +1,7 @@
 import { useState, useEffect, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useStore } from '../store/index.js'
+import { Wordmark } from '../layout/Sidebar.js'
 
 export function Login() {
   const { login } = useStore()
@@ -33,32 +34,34 @@ export function Login() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-neutral-950">
-      <form
-        onSubmit={handleSubmit}
-        className="w-full max-w-sm bg-neutral-900 rounded-xl p-8 flex flex-col gap-5 border border-neutral-800"
-      >
-        <h1 className="text-blue-400 font-semibold text-xl">sgent</h1>
-        <p className="text-neutral-400 text-sm">Enter the server password to continue.</p>
+    <div className="min-h-screen grid place-items-center bg-ink-950 grain px-6">
+      <form onSubmit={handleSubmit} className="w-full max-w-[360px] animate-rise">
+        <Wordmark size="lg" />
+        <h1 className="mt-6 font-display text-[36px] leading-[1.05] tracking-[-0.01em] text-fg">Welcome back.</h1>
+        <p className="mt-2 text-[14px] text-fg-muted">Enter this Sgent server’s password to continue.</p>
 
-        <input
-          type="password"
-          placeholder="Password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          autoFocus
-          className="bg-neutral-800 text-white text-sm rounded px-3 py-2 border border-neutral-700 focus:outline-none focus:border-blue-500 placeholder:text-neutral-600"
-        />
+        <label className="block mt-8">
+          <span className="sr-only">Password</span>
+          <input
+            type="password"
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            autoFocus
+            autoComplete="current-password"
+            className="w-full h-11 rounded-xl bg-ink-850 border border-white/[0.09] px-4 text-[14px] text-fg outline-none placeholder:text-fg-faint focus:border-signal/50 focus:shadow-[0_0_0_4px_rgb(200_245_96/0.07)] transition-all"
+          />
+        </label>
 
-        {error && <p className="text-red-400 text-sm">{error}</p>}
+        {error && <p className="mt-3 text-[13px] text-danger" role="alert">{error}</p>}
         {retryAfter > 0 && (
-          <p className="text-yellow-400 text-sm">Too many attempts. Retry in {retryAfter}s.</p>
+          <p className="mt-3 text-[13px] text-warn" role="alert">Too many attempts. Try again in {retryAfter}s.</p>
         )}
 
         <button
           type="submit"
-          disabled={pending || retryAfter > 0}
-          className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium text-sm py-2 rounded"
+          disabled={pending || retryAfter > 0 || !password}
+          className="mt-4 w-full h-11 rounded-xl bg-signal text-signal-ink text-[14px] font-semibold hover:bg-signal-strong disabled:bg-ink-700 disabled:text-fg-faint transition-colors"
         >
           {pending ? 'Signing in…' : 'Sign in'}
         </button>

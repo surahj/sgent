@@ -227,6 +227,30 @@ export class SessionRepo {
     ).run(p, hibernatedAt, id)
   }
 
+  /** Set (sleep) or clear (wake) the hibernation time; leaves snapshot_path alone. */
+  setHibernatedAt(id: string, at: number | null): void {
+    this.db.prepare<[number | null, string]>(
+      'UPDATE sessions SET hibernated_at = ? WHERE id = ?',
+    ).run(at, id)
+  }
+
+  count(): number {
+    return this.db.prepare<[], { n: number }>('SELECT COUNT(*) AS n FROM sessions').get()?.n ?? 0
+  }
+
+  /** Every session id, unbounded (list() stops at its limit). */
+  ids(): string[] {
+    return this.db.prepare<[], { id: string }>('SELECT id FROM sessions').all().map((r) => r.id)
+  }
+
+  /** Legacy snapshot files still referenced by a session row. */
+  snapshotPaths(): string[] {
+    return this.db
+      .prepare<[], { p: string }>('SELECT snapshot_path AS p FROM sessions WHERE snapshot_path IS NOT NULL')
+      .all()
+      .map((r) => r.p)
+  }
+
   delete(id: string): boolean {
     const r = this.db.prepare<[string]>('DELETE FROM sessions WHERE id = ?').run(id)
     return r.changes > 0
@@ -306,6 +330,11 @@ export class MessageRepo {
       .prepare<[string], { n: number }>('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?')
       .get(sessionId)
     return row?.n ?? 0
+  }
+
+  /** Delete a session's whole conversation (clear chat). Returns the rows removed. */
+  deleteForSession(sessionId: string): number {
+    return this.db.prepare<[string]>('DELETE FROM messages WHERE session_id = ?').run(sessionId).changes
   }
 
   /** Last (turn, ord) used for this session — for resuming append ordinals. */

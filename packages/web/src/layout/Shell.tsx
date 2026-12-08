@@ -1,147 +1,89 @@
+import { useEffect, useState } from 'react'
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
-import { Topbar } from './Topbar.js'
-import { Messages } from '../chat/Messages.js'
-import { PermissionPrompt } from '../chat/PermissionPrompt.js'
-import { Composer } from '../chat/Composer.js'
-import { FileTree } from '../files/Tree.js'
-import { EditorPane } from '../files/Editor.js'
-import { TerminalPane } from '../terminal/Terminal.js'
-import { PreviewPane } from '../preview/PreviewPane.js'
-import { useStore, type CenterTab } from '../store/index.js'
+import { useStore } from '../store/index.js'
+import { ChatColumn } from './ChatColumn.js'
+import { Home } from './Home.js'
+import { Sidebar } from './Sidebar.js'
+import { Workspace } from './Workspace.js'
 
-function FilesPane() {
-  return (
-    <div className="h-full flex flex-col bg-neutral-900 text-neutral-400 text-sm overflow-hidden">
-      <p className="text-xs font-semibold uppercase tracking-wider text-neutral-500 px-3 pt-3 pb-2 shrink-0">Files</p>
-      <FileTree />
-    </div>
-  )
+const SIDEBAR_KEY = 'sgent:sidebar-hidden'
+/** Below this width the sidebar becomes a slide-over drawer. */
+const NARROW = '(max-width: 1100px)'
+
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
+  useEffect(() => {
+    const mq = window.matchMedia(query)
+    const on = () => setMatches(mq.matches)
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [query])
+  return matches
 }
 
-function ChatPane() {
-  return (
-    <div className="h-full flex flex-col bg-neutral-900 min-h-0">
-      <Messages />
-      <PermissionPrompt />
-      <Composer />
-    </div>
-  )
-}
+/**
+ * Chat-first layout: sessions on the left, the conversation in the middle,
+ * and the workspace (preview, code, terminal) on the right.
+ * `sessionId` is the session the URL asks for (null on the home page).
+ */
+export function Shell({ sessionId = null }: { sessionId?: string | null }) {
+  const { current } = useStore()
+  const narrow = useMediaQuery(NARROW)
+  // Wide: a docked sidebar the user can hide (remembered). Narrow: a drawer, closed by default.
+  const [dockHidden, setDockHidden] = useState(() => localStorage.getItem(SIDEBAR_KEY) === '1')
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  useEffect(() => { localStorage.setItem(SIDEBAR_KEY, dockHidden ? '1' : '0') }, [dockHidden])
+  // Picking a session closes the drawer.
+  useEffect(() => { setDrawerOpen(false) }, [sessionId])
+  useEffect(() => {
+    if (!drawerOpen) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawerOpen(false) }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [drawerOpen])
 
-function CenterTabs() {
-  const { centerTab, setCenterTab, preview } = useStore()
-  const showBlueDot = preview.unread && centerTab !== 'preview'
-  const tabs: Array<{ id: CenterTab; label: string; dot?: boolean }> = [
-    { id: 'editor', label: 'Editor' },
-    { id: 'preview', label: 'Preview', dot: showBlueDot },
-    { id: 'split', label: 'Split' },
-  ]
-  return (
-    <div
-      role="tablist"
-      aria-label="Center panel tabs"
-      className="flex items-center gap-1 px-2 pt-1.5 pb-0 bg-neutral-900 border-b border-neutral-800 shrink-0"
-    >
-      {tabs.map((t) => {
-        const active = centerTab === t.id
-        return (
-          <button
-            key={t.id}
-            role="tab"
-            aria-selected={active}
-            onClick={() => setCenterTab(t.id)}
-            className={`text-xs px-3 py-1 rounded-t flex items-center gap-1.5 ${
-              active
-                ? 'bg-neutral-950 text-white border border-neutral-800 border-b-neutral-950 -mb-px'
-                : 'text-neutral-400 hover:text-white hover:bg-neutral-800/50'
-            }`}
-          >
-            {t.label}
-            {t.dot && <span className="w-1.5 h-1.5 rounded-full bg-blue-500" aria-label="new preview" />}
-          </button>
-        )
-      })}
-    </div>
-  )
-}
+  const sidebarHidden = narrow ? !drawerOpen : dockHidden
+  const showSidebar = () => (narrow ? setDrawerOpen(true) : setDockHidden(false))
+  const hideSidebar = () => (narrow ? setDrawerOpen(false) : setDockHidden(true))
+  const opening = sessionId !== null && current?.id !== sessionId
 
-function CenterContent() {
-  const { centerTab } = useStore()
-  if (centerTab === 'editor') {
-    return (
-      <PanelGroup direction="vertical" autoSaveId="shell-v-editor">
-        <Panel defaultSize={65} minSize={20} id="editor" order={1}>
-          <EditorPane />
-        </Panel>
-        <PanelResizeHandle className="h-px bg-neutral-800 hover:bg-blue-500 transition-colors" aria-label="Resize editor/terminal split" />
-        <Panel defaultSize={35} minSize={15} id="terminal" order={2}>
-          <TerminalPane />
-        </Panel>
-      </PanelGroup>
-    )
-  }
-  if (centerTab === 'preview') {
-    return (
-      <PanelGroup direction="vertical" autoSaveId="shell-v-preview">
-        <Panel defaultSize={65} minSize={20} id="preview" order={1}>
-          <PreviewPane />
-        </Panel>
-        <PanelResizeHandle className="h-px bg-neutral-800 hover:bg-blue-500 transition-colors" aria-label="Resize preview/terminal split" />
-        <Panel defaultSize={35} minSize={15} id="terminal" order={2}>
-          <TerminalPane />
-        </Panel>
-      </PanelGroup>
-    )
-  }
-  // Split: editor + preview side-by-side, terminal below
   return (
-    <PanelGroup direction="vertical" autoSaveId="shell-v-split">
-      <Panel defaultSize={65} minSize={20} id="topRow" order={1}>
-        <PanelGroup direction="horizontal" autoSaveId="shell-h-split">
-          <Panel defaultSize={50} minSize={20} id="split-editor" order={1}>
-            <EditorPane />
-          </Panel>
-          <PanelResizeHandle className="w-px bg-neutral-800 hover:bg-blue-500 transition-colors" aria-label="Resize editor/preview split" />
-          <Panel defaultSize={50} minSize={20} id="split-preview" order={2}>
-            <PreviewPane />
-          </Panel>
-        </PanelGroup>
-      </Panel>
-      <PanelResizeHandle className="h-px bg-neutral-800 hover:bg-blue-500 transition-colors" aria-label="Resize split/terminal split" />
-      <Panel defaultSize={35} minSize={15} id="terminal" order={2}>
-        <TerminalPane />
-      </Panel>
-    </PanelGroup>
-  )
-}
-
-export function Shell() {
-  return (
-    <div className="h-screen flex flex-col bg-neutral-950 text-white overflow-hidden">
-      <Topbar />
-      <PanelGroup direction="horizontal" autoSaveId="shell-h" className="flex-1 min-h-0">
-        {/* Files */}
-        <Panel defaultSize={16} minSize={10} maxSize={30} id="files" order={1}>
-          <FilesPane />
-        </Panel>
-        <PanelResizeHandle className="w-px bg-neutral-800 hover:bg-blue-500 transition-colors" aria-label="Resize files panel" />
-
-        {/* Center: tab bar + selected pane */}
-        <Panel defaultSize={55} minSize={30} id="center" order={2}>
-          <div className="h-full flex flex-col min-h-0">
-            <CenterTabs />
-            <div className="flex-1 min-h-0">
-              <CenterContent />
-            </div>
+    <div className="h-screen flex bg-ink-950 grain text-fg overflow-hidden">
+      {!narrow && !dockHidden && (
+        <div className="w-[264px] shrink-0 h-full">
+          <Sidebar onCollapse={hideSidebar} />
+        </div>
+      )}
+      {narrow && drawerOpen && (
+        <div className="fixed inset-0 z-40 flex animate-fade">
+          <div className="w-[284px] max-w-[85vw] h-full shadow-[24px_0_60px_-20px_rgb(0_0_0/0.9)] animate-rise">
+            <Sidebar onCollapse={hideSidebar} />
           </div>
-        </Panel>
-        <PanelResizeHandle className="w-px bg-neutral-800 hover:bg-blue-500 transition-colors" aria-label="Resize center panel" />
-
-        {/* Chat */}
-        <Panel defaultSize={29} minSize={20} maxSize={50} id="chat" order={3}>
-          <ChatPane />
-        </Panel>
-      </PanelGroup>
+          <button className="flex-1 bg-black/55 backdrop-blur-[1px]" aria-label="Close sidebar" onClick={hideSidebar} />
+        </div>
+      )}
+      <main className="flex-1 min-w-0 h-full">
+        {sessionId === null ? (
+          <Home sidebarHidden={sidebarHidden} onShowSidebar={showSidebar} />
+        ) : opening ? (
+          <div className="h-full grid place-items-center" role="status" aria-label="Opening session">
+            <span className="size-5 rounded-full border-2 border-signal/80 border-t-transparent animate-spin" />
+          </div>
+        ) : (
+          <PanelGroup direction="horizontal" autoSaveId="shell-v2" className="h-full">
+            <Panel defaultSize={42} minSize={28} maxSize={64} id="chat" order={1}>
+              <ChatColumn sidebarHidden={sidebarHidden} onShowSidebar={showSidebar} />
+            </Panel>
+            <PanelResizeHandle
+              className="relative w-px bg-white/[0.06] hover:bg-signal/50 data-[resize-handle-state=drag]:bg-signal transition-colors after:absolute after:inset-y-0 after:-inset-x-1.5 after:content-['']"
+              aria-label="Resize chat and workspace"
+            />
+            <Panel defaultSize={58} minSize={30} id="workspace" order={2}>
+              <Workspace />
+            </Panel>
+          </PanelGroup>
+        )}
+      </main>
     </div>
   )
 }

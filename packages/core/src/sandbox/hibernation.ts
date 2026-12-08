@@ -1,7 +1,5 @@
-import { createWriteStream, createReadStream, existsSync, statSync, unlinkSync, mkdirSync } from 'node:fs'
+import { createReadStream, existsSync, readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { pipeline } from 'node:stream/promises'
-import { createGzip } from 'node:zlib'
 import Docker from 'dockerode'
 import type { SessionRepo } from '../db/repo.js'
 
@@ -9,10 +7,12 @@ export interface HibernatorOptions {
   docker: Docker
   repo: SessionRepo
   idleMs: number
+  /**
+   * Where pre-v1.0 snapshot files live. Sleep no longer writes any; a
+   * session still holding one has it consumed on its next wake.
+   */
   snapshotDir: string
-  /** Cap on the compressed snapshot. */
-  maxSnapshotBytes: number
-  /** Called after a session is successfully hibernated (container killed). */
+  /** Called after a session is successfully hibernated (container removed). */
   onHibernated?: (sessionId: string) => void
 }
 
@@ -21,9 +21,23 @@ interface TrackedSession {
   lastActivityAt: number
 }
 
+/** Name of the Docker volume holding a session's /workspace. */
+export const workspaceVolumeName = (sessionId: string): string => `sgent-ws-${sessionId}`
+
+/** How a wake found the session's workspace (logged, and returned for tests). */
+export type WakeSource =
+  | 'volume'                  // the normal case: the volume outlived the container
+  | 'volume+legacy-discarded' // volume had the data; the old snapshot was redundant
+  | 'legacy-snapshot'         // volume was gone; unpacked the old snapshot
+  | 'empty'                   // nothing to restore from
+
 /**
- * Manages workspace hibernation: idle detection → snapshot /workspace →
- * kill container → restore on demand.
+ * Manages workspace hibernation: idle detection → remove the container →
+ * start a new one on the same volume on demand.
+ *
+ * The session's named volume (`sgent-ws-<id>`) is the only copy of
+ * /workspace: removing a container never deletes named volumes, so sleep is
+ * a container removal and wake a container create. No snapshot files.
  *
  * Callers must call trackActivity(sessionId) on every user interaction so
  * the idle timer resets correctly.
@@ -33,6 +47,8 @@ export class Hibernator {
   /** sessionId → in-progress restore Promise (shared by concurrent callers) */
   private restoring = new Map<string, Promise<void>>()
   private timer: NodeJS.Timeout | null = null
+  /** Last wake's source — for tests and diagnostics. */
+  lastWake: { sessionId: string; source: WakeSource } | null = null
 
   constructor(private readonly opts: HibernatorOptions) {}
 
@@ -70,76 +86,24 @@ export class Hibernator {
   }
 
   /**
-   * Snapshot /workspace to disk and kill the container.
-   * Marks session status='hibernated' in the DB on success.
-   * If the snapshot exceeds maxSnapshotBytes, aborts cleanly (container stays alive).
+   * Put a session to sleep: stop and remove its container, keep its volume.
+   * Marks the session hibernated in the DB once the container is gone.
    */
   async hibernate(sessionId: string, containerId: string): Promise<{ ok: true } | { ok: false; reason: string }> {
-    mkdirSync(this.opts.snapshotDir, { recursive: true })
-    const snapPath = join(this.opts.snapshotDir, `${sessionId}.tgz`)
-
-    // Stream /workspace out of the container as a tar archive
     const container = this.opts.docker.getContainer(containerId)
-    let archiveStream: NodeJS.ReadableStream
+    await container.stop({ t: 5 }).catch(() => undefined)
     try {
-      archiveStream = await container.getArchive({ path: '/workspace' })
-    } catch (err) {
-      return { ok: false, reason: `getArchive failed: ${err instanceof Error ? err.message : String(err)}` }
-    }
-
-    // gzip, then write to disk, enforcing the cap on compressed bytes. Raw
-    // tar made any JS project (node_modules: 350–520 MB seen) exceed the old
-    // 100 MB cap, so those sessions never hibernated — or moved off an
-    // outdated sandbox image. Level 1 shrinks node_modules ~3× at low CPU
-    // cost; Docker's putArchive accepts gzipped tar, and still takes the
-    // uncompressed snapshots written before this.
-    let bytesWritten = 0
-    const cap = this.opts.maxSnapshotBytes
-    let capExceeded = false
-
-    const writeStream = createWriteStream(snapPath)
-    try {
-      await pipeline(
-        archiveStream,
-        createGzip({ level: 1 }),
-        async function* (source) {
-          for await (const chunk of source as AsyncIterable<Buffer>) {
-            bytesWritten += chunk.length
-            if (bytesWritten > cap) {
-              capExceeded = true
-              return // stop the generator → pipeline errors out with ERR_STREAM_PREMATURE_CLOSE
-            }
-            yield chunk
-          }
-        },
-        writeStream,
-      )
-    } catch {
-      // pipeline throws when we abort early; clean up the partial file
-      try { unlinkSync(snapPath) } catch { /* best effort */ }
-      if (capExceeded) {
-        return { ok: false, reason: `snapshot exceeded ${cap} bytes` }
-      }
-      return { ok: false, reason: 'snapshot write failed' }
-    }
-    // Returning from the generator does not always make pipeline() throw —
-    // if the over-cap chunk was the last one, it resolves. Never commit a
-    // truncated snapshot: the container is deleted right after.
-    if (capExceeded) {
-      try { unlinkSync(snapPath) } catch { /* best effort */ }
-      return { ok: false, reason: `snapshot exceeded ${cap} bytes` }
-    }
-
-    // Persist the snapshot path then kill the container
-    this.opts.repo.setSnapshotPath(sessionId, snapPath, Date.now())
-    this.opts.repo.setStatus(sessionId, 'hibernated')
-
-    try {
-      await container.stop({ t: 5 }).catch(() => undefined)
+      // No `v: true`: that would delete anonymous volumes; named ones are
+      // never removed with the container either way.
       await container.remove({ force: true })
-    } catch {
-      // Container may already be gone; snapshot is on disk, status set — OK
+    } catch (err) {
+      // The caller decides what a missing container means (tick untracks it);
+      // don't mark a session hibernated whose container may still be running.
+      return { ok: false, reason: `remove failed: ${err instanceof Error ? err.message : String(err)}` }
     }
+
+    this.opts.repo.setHibernatedAt(sessionId, Date.now())
+    this.opts.repo.setStatus(sessionId, 'hibernated')
 
     this.tracked.delete(sessionId)
     this.opts.onHibernated?.(sessionId)
@@ -147,9 +111,9 @@ export class Hibernator {
   }
 
   /**
-   * Restore a hibernated session by piping the snapshot into a fresh container.
+   * Wake a hibernated session: start a container on its volume.
    * Concurrent calls for the same session share a single Promise.
-   * Returns the container id of the restored container.
+   * Returns the container id of the new container.
    */
   async restore(sessionId: string, startContainer: () => Promise<{ containerId: string }>): Promise<string> {
     // Share in-progress restores
@@ -160,6 +124,9 @@ export class Hibernator {
       const p = this._doRestore(sessionId, startContainer).then((id) => {
         resolvedId = id
         this.restoring.delete(sessionId)
+      }, (err: unknown) => {
+        this.restoring.delete(sessionId)
+        throw err
       })
       // Store the shared promise; resolve the returned id separately
       this.restoring.set(sessionId, p)
@@ -177,32 +144,89 @@ export class Hibernator {
     sessionId: string,
     startContainer: () => Promise<{ containerId: string }>,
   ): Promise<string> {
+    const started = Date.now()
     const row = this.opts.repo.get(sessionId)
-    const snapPath = row?.snapshotPath
-    if (!snapPath || !existsSync(snapPath)) {
-      throw new Error(`no snapshot found for session ${sessionId}`)
-    }
+    const legacy = row?.snapshotPath && existsSync(row.snapshotPath) ? row.snapshotPath : null
+    // Must be checked before the container starts: starting it creates the volume.
+    const hadVolume = await this.volumeExists(sessionId)
 
     const { containerId } = await startContainer()
-
-    // Stream snapshot into the container's /workspace
     const container = this.opts.docker.getContainer(containerId)
-    const snapStream = createReadStream(snapPath)
-    await container.putArchive(snapStream, { path: '/' })
 
-    // Update DB
-    this.opts.repo.setSnapshotPath(sessionId, null)
+    let source: WakeSource
+    if (legacy && hadVolume && await this.workspaceHasFiles(container)) {
+      source = 'volume+legacy-discarded'
+    } else if (legacy) {
+      // Pre-v1.0 sleep wrote a snapshot; its volume is gone (or empty).
+      // Docker's putArchive takes both gzipped and plain tar.
+      const stream = createReadStream(legacy)
+      try {
+        await container.putArchive(stream, { path: '/' })
+      } finally {
+        stream.destroy()
+      }
+      source = 'legacy-snapshot'
+    } else if (hadVolume) {
+      source = 'volume'
+    } else {
+      source = 'empty'
+      console.warn(`[hibernation] session ${sessionId} had no workspace volume and no snapshot; woke with an empty /workspace`)
+    }
+
+    if (legacy) {
+      try { unlinkSync(legacy) } catch { /* best effort */ }
+    }
+    if (row?.snapshotPath) this.opts.repo.setSnapshotPath(sessionId, null)
+    this.opts.repo.setHibernatedAt(sessionId, null)
     this.opts.repo.setStatus(sessionId, 'idle')
     this.opts.repo.setContainerId(sessionId, containerId)
-    // The live container is the workspace now; a stale snapshot only costs
-    // disk (hundreds of MB for a JS project). The next hibernation writes a new one.
-    snapStream.destroy()
-    try { unlinkSync(snapPath) } catch { /* best effort */ }
 
     // Re-register in idle tracker
     this.track(sessionId, containerId)
 
+    console.log(`[hibernation] woke ${sessionId} in ${Date.now() - started} ms (${source})`)
+    this.lastWake = { sessionId, source }
     return containerId
+  }
+
+  private async volumeExists(sessionId: string): Promise<boolean> {
+    try {
+      await this.opts.docker.getVolume(workspaceVolumeName(sessionId)).inspect()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** True if the container's /workspace has at least one entry. */
+  private async workspaceHasFiles(container: Docker.Container): Promise<boolean> {
+    try {
+      const exec = await container.exec({
+        Cmd: ['sh', '-c', '[ -n "$(ls -A /workspace 2>/dev/null)" ]'],
+        AttachStdout: false,
+        AttachStderr: false,
+      })
+      await new Promise<void>((resolve, reject) => {
+        exec.start({}, (err: Error | null, stream?: NodeJS.ReadableStream) => {
+          if (err) return reject(err)
+          if (!stream) return resolve()
+          stream.on('end', () => resolve())
+          stream.on('error', reject)
+          stream.resume()
+        })
+      })
+      // exec.start can resolve before the process exits; poll briefly.
+      for (let i = 0; i < 20; i++) {
+        const info = await exec.inspect()
+        if (!info.Running) return info.ExitCode === 0
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      return false
+    } catch {
+      // Can't tell: treat as empty so the legacy snapshot is unpacked (it
+      // overwrites matching paths; nothing in the volume is deleted).
+      return false
+    }
   }
 
   private async tick(): Promise<void> {
@@ -215,7 +239,6 @@ export class Hibernator {
         toHibernate.push({ sessionId, containerId: entry.containerId })
       }
     }
-    // Hibernate serially to avoid I/O spikes
     for (const { sessionId, containerId } of toHibernate) {
       let reason: string
       try {
@@ -226,29 +249,45 @@ export class Hibernator {
         reason = err instanceof Error ? err.message : String(err)
       }
       // The container is already gone (removed elsewhere, or replaced while
-      // the backend restarted): nothing to snapshot, and retrying can't help.
+      // the backend restarted): retrying can't help.
       if (/no such container/i.test(reason)) {
         this.untrack(sessionId)
         console.warn(`[hibernate] session ${sessionId}: container ${containerId.slice(0, 12)} is gone; no longer tracking it`)
         continue
       }
-      // Failed (typically: workspace over the snapshot cap).
-      // Retry after another idle period, not on the next 30s tick — each
-      // attempt streams up to maxSnapshotBytes of tar out of Docker.
+      // Retry after another idle period, not on the next 30s tick.
       const entry = this.tracked.get(sessionId)
       if (entry) entry.lastActivityAt = Date.now()
       console.warn(`[hibernate] session ${sessionId} stays awake: ${reason}`)
     }
   }
+}
 
-  /** Return the snapshot file size in bytes, or undefined if none. */
-  snapshotSize(sessionId: string): number | undefined {
-    const row = this.opts.repo.get(sessionId)
-    if (!row?.snapshotPath || !existsSync(row.snapshotPath)) return undefined
+/** `<session uuid>.tgz` (or `.tar`, before snapshots were gzipped). */
+const SNAPSHOT_NAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(tgz|tar)$/
+
+/**
+ * Delete snapshot files no session row references (pre-v1.0 leftovers and
+ * leaks). Refuses to run when the DB has no sessions at all — an empty or
+ * replaced DB must not wipe the only copy of anyone's workspace.
+ * Returns the deleted file names.
+ */
+export function removeUnreferencedSnapshots(repo: SessionRepo, snapshotDir: string): string[] {
+  if (!existsSync(snapshotDir)) return []
+  if (repo.count() === 0) return []
+  const referenced = new Set(repo.snapshotPaths().map((p) => join(p)))
+  const removed: string[] = []
+  for (const name of readdirSync(snapshotDir)) {
+    // Only files Sgent wrote: SGENT_SNAPSHOT_DIR may point at a shared folder.
+    if (!SNAPSHOT_NAME_RE.test(name)) continue
+    const full = join(snapshotDir, name)
+    if (referenced.has(full)) continue
+    // Rows may hold the path relative to the server's cwd; compare by name too.
+    if ([...referenced].some((p) => p.endsWith(`/${name}`) || p === name)) continue
     try {
-      return statSync(row.snapshotPath).size
-    } catch {
-      return undefined
-    }
+      unlinkSync(full)
+      removed.push(name)
+    } catch { /* best effort */ }
   }
+  return removed
 }

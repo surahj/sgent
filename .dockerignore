@@ -1,0 +1,17 @@
+# Build context for docker/server and docker/sandbox images.
+**/node_modules
+**/dist
+**/__tests__
+**/*.log
+.git
+.claude
+.env
+.env.*
+!.env.example
+.dev.pids
+data
+packages/server/data
+logs
+docs
+progress
+research

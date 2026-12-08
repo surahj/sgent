@@ -1,0 +1,13 @@
+# Destinations sandboxes may reach when SGENT_EGRESS_MODE=strict, one per line.
+# A leading dot matches a domain and its subdomains. Extend it by mounting your
+# own file over /etc/squid/sgent/allowlist.txt (see docker-compose.yml).
+registry.npmjs.org
+registry.yarnpkg.com
+pypi.org
+files.pythonhosted.org
+github.com
+codeload.github.com
+objects.githubusercontent.com
+api.cloudflare.com
+.pages.dev
+deb.nodesource.com

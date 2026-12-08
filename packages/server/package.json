@@ -14,9 +14,10 @@
     "smoke:persist": "node --env-file=../../.env --import tsx src/__smoke-persist.ts"
   },
   "dependencies": {
-    "@sgent/core": "workspace:*",
     "@hono/node-server": "^1.13.0",
+    "@sgent/core": "workspace:*",
     "hono": "^4.6.0",
+    "tsx": "^4.21.0",
     "ws": "^8.20.0",
     "zod": "^3.23.0"
   },

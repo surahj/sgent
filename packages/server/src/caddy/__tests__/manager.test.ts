@@ -150,6 +150,68 @@ describe('CaddyManager (externalCaddy mode)', () => {
     })
   })
 
+  // v1.0 phase 30: the Compose sidecar starts empty after a restart (no
+  // --resume). The manager must put its config and routes back.
+  describe('self-heal (sidecar restarted or late)', () => {
+    const r1 = { sessionId: 's1', port: 3000, upstreamHost: 'sgent-s1' }
+    const r2 = { sessionId: 's2', port: 5173, upstreamHost: 'sgent-s2' }
+    const loads = () => captured.filter((c) => c.url.endsWith('/load'))
+    const puts = () => captured.filter((c) => c.method === 'PUT').map((c) => (c.body as { '@id': string })['@id'])
+
+    it('restores the base config and every wanted route when Caddy lost them', async () => {
+      installFetch(() => ok())
+      await mgr.boot()
+      await mgr.addRoute(r1)
+      await mgr.addRoute(r2)
+      await mgr.removeRoute('s2', 5173) // removed: must not come back
+      installFetch((req) => (req.url.endsWith('/id/sgent_fallback') ? notFound() : ok()))
+      await mgr.heal()
+      expect(loads().length).toBe(1)
+      expect(puts()).toEqual(['sgent_preview__s1__3000'])
+    })
+
+    it('does nothing while Caddy still has the config', async () => {
+      installFetch(() => ok())
+      await mgr.boot()
+      await mgr.addRoute(r1)
+      installFetch(() => ok())
+      await mgr.heal()
+      expect(captured.map((c) => c.method)).toEqual(['GET'])
+    })
+
+    it('applies routes asked for while Caddy was unreachable once it answers', async () => {
+      installFetch(() => { throw new Error('ECONNREFUSED') })
+      await mgr.boot()
+      expect(mgr.getStatus().kind).toBe('down')
+      expect(await mgr.addRoute(r1)).toBe(false)
+      installFetch((req) => (req.url.endsWith('/id/sgent_fallback') ? notFound() : ok()))
+      await mgr.heal()
+      expect(mgr.getStatus().kind).toBe('ready')
+      expect(loads().length).toBe(1)
+      expect(puts()).toEqual(['sgent_preview__s1__3000'])
+    }, 15_000)
+
+    it('removeSession forgets that session\'s routes', async () => {
+      installFetch((req) => (req.url.endsWith('/routes') ? ok([]) : ok()))
+      await mgr.boot()
+      await mgr.addRoute(r1)
+      await mgr.addRoute(r2)
+      await mgr.removeSession('s1')
+      installFetch((req) => (req.url.endsWith('/id/sgent_fallback') ? notFound() : ok()))
+      await mgr.heal()
+      expect(puts()).toEqual(['sgent_preview__s2__5173'])
+    })
+
+    it('marks Caddy down when it stops answering, and an unreachable check changes nothing else', async () => {
+      installFetch(() => ok())
+      await mgr.boot()
+      installFetch(() => { throw new Error('ECONNREFUSED') })
+      await mgr.heal()
+      expect(mgr.getStatus().kind).toBe('down')
+      expect(loads().length).toBe(0)
+    })
+  })
+
   describe('status accessor', () => {
     it('starts in down state', () => {
       const s = new CaddyManager({ externalCaddy: true }).getStatus()

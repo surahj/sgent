@@ -9,8 +9,8 @@ function AuthGuard({ children }: { children: React.ReactNode }) {
   const authenticated = useStore((s) => s.authenticated)
   if (authenticated === null) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-neutral-950">
-        <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+      <div className="min-h-screen grid place-items-center bg-ink-950" role="status" aria-label="Loading">
+        <span className="size-5 rounded-full border-2 border-signal/80 border-t-transparent animate-spin" />
       </div>
     )
   }

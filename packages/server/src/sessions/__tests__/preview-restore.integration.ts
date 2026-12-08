@@ -48,7 +48,7 @@ function rpcCtx(listening: number[], probes: string[]): SandboxContext {
   return { type: 'sandbox-rpc', rpcClient, abortSignal: new AbortController().signal }
 }
 
-function boot(dbPath: string, surviving: () => SandboxContext | null) {
+function boot(dbPath: string, surviving: () => SandboxContext | null, docker?: { volumes: string[] }) {
   const { db, projects, sessions, messages, rules } = openSgentDb(dbPath)
   const routes: PreviewRouteRequest[] = []
   const caddy = {
@@ -60,7 +60,21 @@ function boot(dbPath: string, surviving: () => SandboxContext | null) {
   const published: unknown[] = []
   const publish = fanout.publish.bind(fanout)
   fanout.publish = (sid, ev) => (published.push(ev), publish(sid, ev))
-  const orchestrator = new SandboxOrchestrator()
+  // With `docker`, the orchestrator sees the session DB and these workspace volumes.
+  const orchestrator = docker
+    ? new SandboxOrchestrator({
+        sessionRepo: sessions,
+        instanceId: 'test',
+        docker: {
+          getVolume: (name: string) => ({
+            inspect: async () => {
+              if (!docker.volumes.includes(name)) throw new Error('(HTTP code 404) no such volume')
+              return { Name: name }
+            },
+          }),
+        } as never,
+      })
+    : new SandboxOrchestrator()
   let lookups = 0
   orchestrator.reconnectExisting = async () => (lookups++, surviving())
   let factoryCalls = 0
@@ -158,6 +172,45 @@ describe('preview restore after a backend restart', () => {
     assert.deepEqual(b.routes, [])
     assert.deepEqual(b.previews(), [])
     assert.deepEqual(b.sessions.get(id)?.state.previewPorts, [])
+    b.close()
+  })
+
+  // v1.0 phase 29: `make down` (or a Docker restart) removes containers but
+  // keeps workspace volumes. Those sessions are asleep, not wiped: the next
+  // visit must wake them and restart their dev servers.
+  const dev = { name: 'web', command: 'npx next dev -p 3000', port: 3000, pid: 7, ptyId: 'pty-1', livePort: 3000 }
+  async function withDevServer(): Promise<string> {
+    const id = await withPreviews(dbPath, [3000])
+    const b0 = boot(dbPath, () => null)
+    b0.sessions.updateState(id, { ...b0.sessions.get(id)!.state, devServers: [dev] })
+    b0.close()
+    return id
+  }
+
+  it('container gone, volume kept: the session goes to sleep with its dev servers recorded', async () => {
+    const id = await withDevServer()
+    const b = boot(dbPath, () => null, { volumes: [`sgent-ws-${id}`] })
+    await b.mgr.restorePreviews()
+
+    const row = b.sessions.get(id)!
+    assert.equal(row.status, 'hibernated')
+    assert.deepEqual(row.state.devServers, [dev]) // the wake restarts these
+    assert.deepEqual(row.state.previewPorts, [])
+    assert.deepEqual(b.routes, [])
+    assert.deepEqual(b.previews(), [['preview:unavailable', 3000, undefined]])
+    assert.equal(b.factoryCalls(), 0) // nothing started until someone visits
+    b.close()
+  })
+
+  it('container and volume both gone: records cleared, status unchanged, as before', async () => {
+    const id = await withDevServer()
+    const b = boot(dbPath, () => null, { volumes: [] })
+    await b.mgr.restorePreviews()
+
+    const row = b.sessions.get(id)!
+    assert.notEqual(row.status, 'hibernated')
+    assert.deepEqual(row.state.devServers, [])
+    assert.deepEqual(row.state.previewPorts, [])
     b.close()
   })
 

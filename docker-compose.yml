@@ -1,0 +1,107 @@
+# Sgent in Docker: `docker compose up -d` (or `make up`), then open
+# http://localhost:3000. Settings come from .env (copy .env.example).
+#
+#   browser ──127.0.0.1:3000──▶ caddy ─┬─ localhost:3000                       → server:8787 (UI, /api, /ws)
+#                                       └─ <session>-<port>.preview.localhost:3000 → sgent-<session>:<port>
+#
+# Networks:
+#   control  server ⇄ caddy (app, admin API). Sandboxes are not on it.
+#   sandbox  internal (no route out): server, caddy, egress and the sgent-*
+#            sandbox containers the server starts through the Docker socket.
+#   egress   the egress proxy's way to the internet.
+# Sandboxes reach the internet only through the egress proxy, which refuses
+# the host and private networks (SGENT_EGRESS_MODE: filtered | strict | open).
+
+name: sgent
+
+services:
+  server:
+    image: ghcr.io/surahj/sgent-server:${SGENT_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/server/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Fixed by this file; .env values for these are ignored.
+      # Listen on the control network only: sandboxes can't reach the API.
+      HOST: server-control
+      PORT: "8787"
+      SGENT_DATA_DIR: /data
+      SGENT_WEB_DIST: /app/packages/web/dist
+      SGENT_CADDY_EXTERNAL: "1"
+      CADDY_ADMIN_URL: http://caddy-admin:2019
+      CADDY_HTTP_PORT: "3000"
+      SGENT_APP_UPSTREAM: server-control:8787
+      SGENT_SANDBOX_NETWORK: sgent_sandbox
+      SGENT_EGRESS_PROXY: http://egress:3128
+      SGENT_EGRESS_DIRECT_NETWORK: sgent_egress
+      # From .env or the shell.
+      SGENT_EGRESS_MODE: ${SGENT_EGRESS_MODE:-filtered}
+      SGENT_PUBLIC_URL: ${SGENT_PUBLIC_URL:-http://localhost:${SGENT_HTTP_PORT:-3000}}
+      SGENT_BIND: ${SGENT_BIND:-127.0.0.1}
+      SGENT_SANDBOX_IMAGE: ${SGENT_SANDBOX_IMAGE:-ghcr.io/surahj/sgent-sandbox:${SGENT_VERSION:-latest}}
+    volumes:
+      - sgent-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    # The socket's group, so the non-root server can use it: 0 on Docker
+    # Desktop; on Linux usually the `docker` group (getent group docker).
+    group_add:
+      - "${DOCKER_GID:-0}"
+    # Lets the server reach services on your machine (e.g. a local Ollama) on
+    # Linux as on Docker Desktop. Sandboxes don't get this.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      control:
+        aliases: [server-control]
+      sandbox: {}
+    depends_on: [caddy, egress]
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11-alpine
+    # Starts empty every time: the server loads the whole config through the
+    # admin API at startup and again whenever Caddy comes back without it.
+    # (No --resume: a saved config from an older version could lock the server out.)
+    command: caddy run
+    environment:
+      # Admin API on the control network only.
+      CADDY_ADMIN: caddy-admin:2019
+    ports:
+      - "${SGENT_BIND:-127.0.0.1}:${SGENT_HTTP_PORT:-3000}:3000"
+    networks:
+      control:
+        aliases: [caddy-admin]
+      # To reach previews (sgent-<session>:<port>).
+      sandbox: {}
+    restart: unless-stopped
+
+  egress:
+    image: ghcr.io/surahj/sgent-egress:${SGENT_VERSION:-latest}
+    build:
+      context: docker/egress
+    environment:
+      SGENT_EGRESS_MODE: ${SGENT_EGRESS_MODE:-filtered}
+    volumes:
+      # strict mode's allow-list; point SGENT_EGRESS_ALLOWLIST at your own file.
+      - ${SGENT_EGRESS_ALLOWLIST:-./docker/egress/allowlist.txt}:/etc/squid/sgent/allowlist.txt:ro
+    networks:
+      sandbox:
+        aliases: [egress]
+      egress: {}
+    restart: unless-stopped
+
+networks:
+  control:
+    name: sgent_control
+  sandbox:
+    name: sgent_sandbox
+    internal: true
+  # Also joined directly by sandboxes in SGENT_EGRESS_MODE=open (unfiltered).
+  egress:
+    name: sgent_egress
+
+volumes:
+  sgent-data:

@@ -18,6 +18,7 @@ export type ServerEvent =
   | { type: 'pty:error'; ptyId: string; message: string }
   | { type: 'error'; message: string; recoverable: boolean }
   | { type: 'session:renamed'; sessionId: string; title: string }
+  | { type: 'session:cleared'; sessionId: string }
 
 // Per-connection control messages — sent directly on the socket, not via fanout.
 export type ControlEvent =

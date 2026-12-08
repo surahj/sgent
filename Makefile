@@ -16,7 +16,7 @@ CYAN  := \033[36m
 YELLOW:= \033[33m
 RESET := \033[0m
 
-.PHONY: help setup build-sandbox dev stop restart logs clean test typecheck native-check
+.PHONY: help setup build-sandbox dev stop restart logs clean test typecheck native-check prune-sandboxes up down compose-logs
 
 help: ## Show available commands
 	@printf "$(BOLD)Sgent — self-hostable AI coding agent$(RESET)\n\n"
@@ -192,3 +192,39 @@ clean: ## Remove logs, pids, and dist artifacts
 	@printf "$(BOLD)→ Cleaning...$(RESET)\n"
 	@rm -rf logs .dev.pids packages/*/dist
 	@printf "  $(GREEN)Done$(RESET)\n"
+
+# ── Docker Compose ────────────────────────────────────────────────────────────
+COMPOSE_PORT := $(or $(SGENT_HTTP_PORT),$(call env_value,SGENT_HTTP_PORT),3000)
+COMPOSE_URL := $(or $(SGENT_PUBLIC_URL),$(call env_value,SGENT_PUBLIC_URL),http://localhost:$(COMPOSE_PORT))
+
+up: ## Build and start Sgent in Docker Compose (http://localhost:3000)
+	@docker info >/dev/null 2>&1 || (printf "$(YELLOW)ERROR: Docker not running$(RESET)\n" && exit 1)
+	@docker compose up -d --build
+	@printf "$(BOLD)→ Waiting for the server$(RESET)"
+	@for i in $$(seq 1 90); do \
+		cid=$$(docker compose ps -q server); \
+		state=$$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $$cid 2>/dev/null); \
+		case "$$state" in \
+			"running healthy") printf " $(GREEN)ready$(RESET)\n\n  Open $(CYAN)$(COMPOSE_URL)$(RESET)\n  Logs → $(CYAN)make compose-logs$(RESET)\n\n"; exit 0;; \
+			exited*|dead*|restarting*) printf " $(YELLOW)stopped$(RESET)\n"; docker compose logs --tail=20 server; exit 1;; \
+		esac; \
+		printf "."; sleep 2; \
+	done; printf " $(YELLOW)timeout$(RESET) — see make compose-logs\n"; exit 1
+
+down: ## Stop the Compose stack and its sandboxes (data and workspaces are kept)
+	@# Sandboxes are started by the server, not by Compose, so `docker compose
+	@# down` leaves them running. Stop the server first (it would re-warm the
+	@# pool), then remove the containers on the stack's sandbox network; their
+	@# workspace volumes stay, as when a session hibernates.
+	@docker compose stop server
+	@ids=$$(docker network inspect sgent_sandbox >/dev/null 2>&1 && docker ps -aq --filter label=sgent.managed=true --filter network=sgent_sandbox); \
+	if [ -n "$$ids" ]; then \
+		docker rm -f $$ids >/dev/null && printf "  removed $$(echo $$ids | wc -w | tr -d ' ') sandbox container(s); workspaces kept\n"; \
+	fi
+	@docker compose down
+
+compose-logs: ## Tail the Compose stack's logs (Ctrl+C to exit)
+	@docker compose logs -f --tail=100
+
+prune-sandboxes: ## List workspace volumes with no session (CONFIRM=1 removes them)
+	@cd packages/server && node --env-file-if-exists=$(ROOT)/.env --import tsx src/scripts/prune-sandboxes.ts

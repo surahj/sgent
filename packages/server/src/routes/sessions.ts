@@ -60,6 +60,14 @@ export function sessionsRoutes(mgr: SessionManager, deps?: SessionsRouteDeps): H
     return c.json({ error: 'turn in flight' }, 409)
   })
 
+  // Clear chat: the conversation goes, the session's files and sandbox stay.
+  r.post('/:id/clear', async (c) => {
+    const res = await mgr.clearChat(c.req.param('id'))
+    if (res === 'not_found') return c.json({ error: 'not found' }, 404)
+    if (res === 'in_flight') return c.json({ error: 'turn in flight' }, 409)
+    return c.json({ ok: true })
+  })
+
   r.post('/:id/abort', async (c) => {
     const ok = mgr.abort(c.req.param('id'))
     if (!ok) return c.json({ error: 'no in-flight turn for this session' }, 404)

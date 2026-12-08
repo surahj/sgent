@@ -1,11 +1,7 @@
 import { useState } from 'react'
+import { Icon } from '../components/Icon.js'
 
-interface Props {
-  url: string
-  projectName: string
-}
-
-export function DeployCard({ url, projectName }: Props) {
+export function DeployCard({ url, projectName }: { url: string; projectName: string }) {
   const [copied, setCopied] = useState(false)
 
   function copy() {
@@ -16,35 +12,40 @@ export function DeployCard({ url, projectName }: Props) {
   }
 
   return (
-    <div className="rounded-lg border border-green-800 bg-green-950/40 px-4 py-3 mb-3 text-sm">
-      <div className="flex items-center gap-2 mb-2">
-        <span className="text-green-400 font-medium">Deployed</span>
-        <span className="text-neutral-500">·</span>
-        <span className="text-neutral-400">{projectName}</span>
+    <div className="my-3 rounded-2xl border border-ok/25 bg-[linear-gradient(135deg,rgb(110_231_160/0.09),rgb(110_231_160/0.015))] p-4 animate-rise">
+      <div className="flex items-center gap-2.5">
+        <span className="grid place-items-center size-8 rounded-lg bg-ok/15 text-ok"><Icon name="rocket" size={16} /></span>
+        <div className="min-w-0">
+          <p className="text-[13.5px] font-medium text-fg">Deployed</p>
+          <p className="text-[12px] text-fg-subtle truncate">{projectName}</p>
+        </div>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="mt-3 flex items-center gap-1.5 rounded-xl bg-ink-950/70 border border-white/[0.06] pl-3 pr-1 h-10">
+        <Icon name="globe" size={14} className="text-fg-subtle" />
         <a
           href={url}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-green-300 hover:text-green-200 underline underline-offset-2 truncate flex-1 min-w-0"
+          className="flex-1 min-w-0 truncate font-mono text-[12.5px] text-ok hover:underline underline-offset-2"
         >
-          {url}
+          {url.replace(/^https?:\/\//, '')}
         </a>
         <button
           onClick={copy}
-          className="shrink-0 text-xs px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 transition-colors"
+          aria-label={copied ? 'Copied' : 'Copy link'}
+          className="h-8 flex items-center gap-1.5 px-2.5 rounded-lg text-[12px] text-fg-muted hover:text-fg hover:bg-white/[0.06] transition-colors"
         >
-          {copied ? 'Copied!' : 'Copy'}
+          <Icon name={copied ? 'check' : 'copy'} size={14} />
+          {copied ? 'Copied' : 'Copy'}
         </button>
         <a
           href={url}
           target="_blank"
           rel="noopener noreferrer"
-          className="shrink-0 text-xs px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 transition-colors"
-          aria-label="Open in new tab"
+          aria-label="Open the deployed site in a new tab"
+          className="grid place-items-center size-8 rounded-lg text-fg-muted hover:text-fg hover:bg-white/[0.06] transition-colors"
         >
-          ↗
+          <Icon name="external" size={14} />
         </a>
       </div>
     </div>

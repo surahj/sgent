@@ -75,7 +75,7 @@ type Hib = { hibernate: (id: string, cid: string) => Promise<{ ok: true } | { ok
 
 function withDocker(o: SandboxOrchestrator, opts: { status?: string; image: string; current: string }) {
   ;(o as unknown as { docker: unknown }).docker = {
-    getContainer: () => ({ inspect: async () => ({ Id: 'cid', Image: opts.image, State: { Status: opts.status ?? 'running' } }) }),
+    getContainer: () => ({ inspect: async () => ({ Id: 'cid', Image: opts.image, State: { Status: opts.status ?? 'running' }, Config: { Env: ['SGENT_RPC_TOKEN=t'], Labels: { 'sgent.egress': 'host' } } }) }),
     getImage: () => ({ inspect: async () => ({ Id: opts.current }) }),
   }
 }
@@ -118,10 +118,10 @@ describe('SandboxOrchestrator stale-image migration', () => {
     expect(calls).toEqual([])
   })
 
-  it('keeps the old container when the snapshot is refused', async () => {
+  it('keeps the old container when it cannot be removed', async () => {
     const o = new SandboxOrchestrator()
     withDocker(o, { image: 'sha:old', current: 'sha:new' })
-    withHibernator(o, { ok: false, reason: 'snapshot exceeded 100 bytes' })
+    withHibernator(o, { ok: false, reason: 'remove failed: conflict' })
     await expect(quiet(() => migrate(o))).resolves.toBeUndefined()
   })
 })
@@ -159,6 +159,7 @@ describe('SandboxOrchestrator preserved containers', () => {
         { Id: 'c-kept', State: 'running', Labels: { 'sgent.session': 'kept' } },
         { Id: 'c-off', State: 'exited', Labels: { 'sgent.session': 'off' } },
       ],
+      getImage: () => ({ inspect: async () => ({ Id: 'sha:img' }) }), // boot checks the image is present
     }
     await o.cleanupStale(new Set(['kept', 'off']))
     const dataDir = mkdtempSync(join(tmpdir(), 'sgent-orch-')) // boot writes instance.id here

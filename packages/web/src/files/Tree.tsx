@@ -1,22 +1,19 @@
 import { useEffect } from 'react'
+import { Icon } from '../components/Icon.js'
 import { useStore } from '../store/index.js'
 import type { DirEntry } from '../lib/types.js'
 
 const WORKSPACE = '/workspace'
 
-interface TreeNodeProps {
-  path: string
-  entry: DirEntry
-  depth: number
-}
-
-function TreeNode({ path, entry, depth }: TreeNodeProps) {
+function TreeNode({ path, entry, depth }: { path: string; entry: DirEntry; depth: number }) {
   const { tree, activeFile, loadDir, collapseDir, openFile } = useStore()
-  const isExpanded = entry.kind === 'dir' && path in tree
+  const isDir = entry.kind === 'dir'
+  const isExpanded = isDir && path in tree
   const children = tree[path] ?? []
+  const active = activeFile === path
 
   function handleClick() {
-    if (entry.kind === 'dir') {
+    if (isDir) {
       if (isExpanded) collapseDir(path)
       else void loadDir(path)
     } else {
@@ -27,27 +24,28 @@ function TreeNode({ path, entry, depth }: TreeNodeProps) {
   return (
     <div>
       <div
-        role="button"
+        role="treeitem"
+        aria-expanded={isDir ? isExpanded : undefined}
+        aria-selected={active}
         tabIndex={0}
         onClick={handleClick}
-        onKeyDown={(e) => { if (e.key === 'Enter') handleClick() }}
-        className={`flex items-center gap-1 py-0.5 cursor-pointer hover:bg-neutral-700 text-sm select-none ${
-          activeFile === path ? 'bg-neutral-700 text-white' : 'text-neutral-300'
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleClick() } }}
+        className={`relative flex items-center gap-1.5 h-7 pr-2 mx-1.5 rounded-md cursor-pointer select-none text-[13px] transition-colors ${
+          active ? 'bg-signal/[0.09] text-fg' : 'text-fg-muted hover:bg-white/[0.04] hover:text-fg'
         }`}
-        style={{ paddingLeft: `${(depth + 1) * 12}px` }}
+        style={{ paddingLeft: `${8 + depth * 14}px` }}
       >
-        <span className="shrink-0 text-neutral-500 text-xs w-3">
-          {entry.kind === 'dir' ? (isExpanded ? '▾' : '▸') : ''}
+        {Array.from({ length: depth }, (_, i) => (
+          <span key={i} className="absolute top-0 bottom-0 w-px bg-white/[0.05]" style={{ left: `${14 + i * 14}px` }} aria-hidden="true" />
+        ))}
+        <span className="w-3 grid place-items-center text-fg-faint">
+          {isDir && <Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} strokeWidth={2} />}
         </span>
+        <Icon name={isDir ? 'folder' : 'file'} size={14} className={isDir ? 'text-fg-subtle' : active ? 'text-signal' : 'text-fg-faint'} />
         <span className="truncate">{entry.name}</span>
       </div>
       {isExpanded && children.map((child) => (
-        <TreeNode
-          key={child.name}
-          path={`${path}/${child.name}`}
-          entry={child}
-          depth={depth + 1}
-        />
+        <TreeNode key={child.name} path={`${path}/${child.name}`} entry={child} depth={depth + 1} />
       ))}
     </div>
   )
@@ -61,20 +59,25 @@ export function FileTree() {
     if (current) void loadDir(WORKSPACE)
   }, [current?.id])
 
-  if (!current) {
-    return <p className="text-xs text-neutral-600 italic p-3">No session</p>
-  }
+  if (!current) return null
   if (!rootEntries) {
-    return <p className="text-xs text-neutral-600 italic p-3">Loading…</p>
+    return (
+      <div className="px-4 py-2 space-y-2" aria-label="Loading files">
+        {[70, 52, 84, 46].map((w, i) => (
+          <div key={i} className="h-3 rounded bg-white/[0.04] animate-pulse" style={{ width: `${w}%` }} />
+        ))}
+      </div>
+    )
   }
   if (rootEntries.length === 0) {
     return (
-      <div className="p-3">
-        <p className="text-xs text-neutral-600 italic">Empty workspace</p>
+      <div className="px-4 py-3">
+        <p className="text-[12.5px] leading-relaxed text-fg-subtle">The workspace is empty. Files the agent creates show up here.</p>
         <button
           onClick={() => void loadDir(WORKSPACE)}
-          className="mt-1 text-xs text-neutral-500 hover:text-neutral-300 underline"
+          className="mt-2 h-7 inline-flex items-center gap-1.5 px-2 -ml-2 rounded-md text-[12px] text-fg-muted hover:text-fg hover:bg-white/[0.05]"
         >
+          <Icon name="refresh" size={13} />
           Refresh
         </button>
       </div>
@@ -82,14 +85,9 @@ export function FileTree() {
   }
 
   return (
-    <div className="overflow-y-auto">
+    <div role="tree" aria-label="Workspace files" className="flex-1 min-h-0 overflow-y-auto pb-3">
       {rootEntries.map((entry) => (
-        <TreeNode
-          key={entry.name}
-          path={`${WORKSPACE}/${entry.name}`}
-          entry={entry}
-          depth={0}
-        />
+        <TreeNode key={entry.name} path={`${WORKSPACE}/${entry.name}`} entry={entry} depth={0} />
       ))}
     </div>
   )

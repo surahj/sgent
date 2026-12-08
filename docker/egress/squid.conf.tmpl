@@ -1,0 +1,29 @@
+# Rendered by entrypoint.sh. Mode: @MODE@
+http_port 3128
+
+acl SSL_ports port 443
+acl Safe_ports port 80 443
+acl CONNECT method CONNECT
+
+# The host, private networks, loopback, link-local (incl. cloud metadata
+# 169.254.169.254), CGNAT and IPv6 local ranges. Checked against the address
+# the proxy actually connects to, so DNS names pointing inside are caught too.
+acl blocked dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4 ::1 fc00::/7 fe80::/10
+
+http_access deny !Safe_ports
+http_access deny CONNECT !SSL_ports
+http_access deny blocked
+@STRICT@
+http_access allow all
+
+# No caching: a pass-through filter.
+cache deny all
+cache_mem 0 MB
+# One line per request on stdout (docker compose logs egress).
+logformat sgent %{%Y-%m-%dT%H:%M:%S}tl %>a %rm %ru %>Hs %<st
+access_log stdio:/dev/stdout sgent
+cache_log stdio:/dev/stderr
+pid_filename none
+# Don't reveal the client address to destinations.
+forwarded_for delete
+shutdown_lifetime 1 seconds

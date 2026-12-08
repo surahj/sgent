@@ -6,10 +6,13 @@ import {
   createProvider,
   createSandboxRegistry,
   openSgentDb,
+  publicUrlFromEnv,
+  SandboxImageError,
+  SandboxNetworkError,
   SandboxOrchestrator,
 } from '@sgent/core'
 import { createApp } from './app.js'
-import { resolveAuth } from './auth.js'
+import { AuthConfigError, cookieSecure, resolveAuth } from './auth.js'
 import { watchPreviewActivity } from './caddy/activity.js'
 import { CaddyManager } from './caddy/manager.js'
 import { SessionManager } from './sessions/manager.js'
@@ -26,8 +29,21 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
 
   const serverStartedAt = Date.now()
 
-  const auth = await resolveAuth(process.env, dataDir)
-  const isSecure = process.env['SGENT_TLS'] === '1'
+  let auth: Awaited<ReturnType<typeof resolveAuth>>
+  try {
+    auth = await resolveAuth(process.env, dataDir)
+  } catch (err) {
+    if (err instanceof AuthConfigError) {
+      console.error(`[startup] ${err.message}`)
+      process.exit(1)
+    }
+    throw err
+  }
+  const isSecure = cookieSecure(process.env)
+  const publicUrl = publicUrlFromEnv(process.env)
+  if (publicUrl && /^[\d.]+$|:/.test(publicUrl.hostname) && !process.env['SGENT_PREVIEW_BASE_URL']) {
+    console.warn(`[startup] SGENT_PUBLIC_URL uses an IP address; previews need a host name (<session>-<port>.preview.<host>). Set SGENT_PREVIEW_BASE_URL to a wildcard DNS name.`)
+  }
 
   const provider = createProvider()
   const registry = createSandboxRegistry()
@@ -35,7 +51,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   const dbPath = process.env['SGENT_DB'] ?? `${dataDir}/sgent.db`
   const opened = openSgentDb(dbPath)
 
-  const orchestrator = new SandboxOrchestrator({ sessionRepo: opened.sessions })
+  const orchestrator = new SandboxOrchestrator({ sessionRepo: opened.sessions, dataDir })
 
   if (opened.migration.from !== opened.migration.to) {
     console.log(`[db] migrated schema ${opened.migration.from} → ${opened.migration.to}`)
@@ -73,6 +89,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
     orchestrator,
     fanout,
     serverStartedAt,
+    webDist: process.env['SGENT_WEB_DIST'] || undefined,
   })
 
   // Build a node http.Server with Hono's request listener so we can attach
@@ -96,9 +113,22 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   })
 
   console.log(`sgent server listening on http://${host}:${port}  auth=${auth.kind}`)
+  if (publicUrl) console.log(`[startup] open ${publicUrl.origin}`)
 
   // Sweep leaked containers and warm the pool in the background.
   const sandboxReady = (async () => {
+    try {
+      await orchestrator.checkSandboxNetwork()
+    } catch (err) {
+      // A misconfigured network makes every session fail: stop with the
+      // reason instead of serving a broken app. (Docker being down is not
+      // fatal here; it is reported below and sessions retry.)
+      if (err instanceof SandboxNetworkError) {
+        console.error(`[startup] ${err.message}`)
+        process.exit(1)
+      }
+    }
+    if (orchestrator.sandboxNetwork) console.log(`[sandbox] network mode: sandboxes join ${orchestrator.sandboxNetwork}`)
     try {
       // Preserve containers for sessions still in the DB so dev servers
       // survive backend restarts (tsx --watch). Only orphaned containers
@@ -114,6 +144,11 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
       const ps = orchestrator.poolStatus()
       if (ps.capacity > 0) console.log(`[pool] warming ${ps.capacity} container(s)`)
     } catch (err) {
+      // No sandbox image means no session can run: stop with the reason.
+      if (err instanceof SandboxImageError) {
+        console.error(`[startup] ${err.message}`)
+        process.exit(1)
+      }
       console.warn('[startup] pool/hibernator boot skipped:', err instanceof Error ? err.message : err)
     }
   })()
@@ -121,6 +156,16 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   // Caddy boot is best-effort: if the binary isn't installed or the admin
   // API never comes up, preview routes silently no-op. Don't block the
   // HTTP listener or the pool warm-up on it.
+  // Compose: requests from the sandbox network never reach the app through Caddy.
+  if (orchestrator.sandboxNetwork) {
+    try {
+      const subnets = await orchestrator.sandboxSubnets()
+      caddy.setAppDenyRanges(subnets)
+      console.log(`[caddy] app route refuses the sandbox network (${subnets.join(', ') || 'no subnet found'})`)
+    } catch (err) {
+      console.warn('[caddy] could not read the sandbox network subnets:', err instanceof Error ? err.message : err)
+    }
+  }
   const caddyReady = caddy.boot()
 
   // Previews whose containers survived this restart need their routes and UI

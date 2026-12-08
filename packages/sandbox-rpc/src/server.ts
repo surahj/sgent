@@ -1,3 +1,5 @@
+import { timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
 import { WebSocketServer } from 'ws'
 import { makeAbortProcessHandler } from './handlers/abort-process.js'
 import { makeDeleteFileHandler } from './handlers/delete-file.js'
@@ -7,6 +9,7 @@ import { createPtyStore } from './handlers/pty.js'
 import { makeReadFileHandler } from './handlers/read-file.js'
 import { makeRunCommandHandler } from './handlers/run-command.js'
 import { makeSearchTextHandler } from './handlers/search-text.js'
+import { makeWebFetchHandler } from './handlers/web-fetch.js'
 import { makeWriteFileHandler } from './handlers/write-file.js'
 import {
   isRpcRequest,
@@ -20,6 +23,22 @@ export interface ServerOptions {
   workspace: Workspace
   port: number
   host?: string
+  /**
+   * Shared secret the backend sends as `Authorization: Bearer <token>`.
+   * Connections without it are refused before the WebSocket opens, so other
+   * sandboxes on the same network (and other local processes in dev mode)
+   * can't drive this one. The entry point requires it; only tests omit it.
+   */
+  token?: string
+}
+
+/** Constant-time check of an `Authorization: Bearer <token>` header. */
+export function bearerMatches(header: string | undefined, token: string): boolean {
+  const m = /^Bearer (.+)$/.exec(header ?? '')
+  if (!m) return false
+  const got = Buffer.from(m[1]!)
+  const want = Buffer.from(token)
+  return got.length === want.length && timingSafeEqual(got, want)
 }
 
 export function startServer(opts: ServerOptions): { wss: WebSocketServer; close: () => Promise<void> } {
@@ -39,6 +58,7 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
     delete_file: makeDeleteFileHandler(opts.workspace),
     move_file: makeMoveFileHandler(opts.workspace),
     search_text: makeSearchTextHandler(opts.workspace),
+    web_fetch: makeWebFetchHandler(),
   }
 
   const handlers: Record<string, Handler> = {
@@ -47,7 +67,14 @@ export function startServer(opts: ServerOptions): { wss: WebSocketServer; close:
     abort_process: makeAbortProcessHandler({ closePty: ptyStore.closePty }),
   }
 
-  const wss = new WebSocketServer({ host: opts.host ?? '127.0.0.1', port: opts.port })
+  const token = opts.token
+  const wss = new WebSocketServer({
+    host: opts.host ?? '127.0.0.1',
+    port: opts.port,
+    ...(token
+      ? { verifyClient: (info: { req: IncomingMessage }) => bearerMatches(info.req.headers['authorization'], token) }
+      : {}),
+  })
 
   wss.on('connection', (ws) => {
     // Redirect PTY output to the new socket. Any PTYs that were running while
@@ -156,7 +183,15 @@ if (isMain) {
   const root = process.env['WORKSPACE'] ?? '/workspace'
   const port = parseInt(process.env['RPC_PORT'] ?? '7700', 10)
   const host = process.env['RPC_HOST'] ?? '127.0.0.1'
-  const { wss } = startServer({ workspace: new Workspace(root), port, host })
+  // Read the token, then drop it from the environment so commands and dev
+  // servers this agent starts don't inherit it.
+  const token = process.env['SGENT_RPC_TOKEN']
+  delete process.env['SGENT_RPC_TOKEN']
+  if (!token) {
+    console.error('[sandbox-rpc] SGENT_RPC_TOKEN is not set; refusing to start without it (the Sgent backend sets it on every sandbox)')
+    process.exit(1)
+  }
+  const { wss } = startServer({ workspace: new Workspace(root), port, host, token })
   wss.on('listening', () => {
     console.log(`[sandbox-rpc] listening on ws://${host}:${port} (workspace=${root})`)
   })

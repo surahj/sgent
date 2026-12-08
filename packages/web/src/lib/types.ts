@@ -6,6 +6,8 @@ export interface SessionDto {
   permissionMode: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions'
   createdAt: string
   updatedAt: string
+  /** Epoch ms of the last turn (list endpoint). */
+  lastTurnAt?: number
 }
 
 // Shape returned by GET /api/sessions/:id — includes full message history

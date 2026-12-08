@@ -15,6 +15,7 @@ const wireEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pty:error'), ptyId: z.string(), message: z.string(), eventId: z.number() }),
   z.object({ type: z.literal('error'), message: z.string(), recoverable: z.boolean(), eventId: z.number() }),
   z.object({ type: z.literal('session:renamed'), sessionId: z.string(), title: z.string(), eventId: z.number() }),
+  z.object({ type: z.literal('session:cleared'), sessionId: z.string(), eventId: z.number() }),
 ])
 
 export type WireEvent = z.infer<typeof wireEventSchema>

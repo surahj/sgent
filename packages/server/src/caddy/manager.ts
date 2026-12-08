@@ -5,6 +5,7 @@ import {
   CADDY_ADMIN,
   CADDY_HTTP_PORT,
   CADDY_SERVER_NAME,
+  FALLBACK_ROUTE_ID,
   previewRoute,
   routeId,
 } from './templates.js'
@@ -12,13 +13,15 @@ import {
 const ADMIN_URL = CADDY_ADMIN.url
 const READY_TIMEOUT_MS = 10_000
 const READY_POLL_INTERVAL_MS = 250
+/** External Caddy: how often to check it still has sgent's config. */
+const WATCH_INTERVAL_MS = 10_000
 
 // Caddy 2.11+ enforces an Origin header on admin requests. Node's fetch
 // doesn't set one by default; without this, every admin call 403s with
-// "client is not allowed to access from origin ''". The value must match
-// the auto-derived origins for `admin.listen = 127.0.0.1:2019`.
-// Caddy checks Origin against the admin listen address.
-const ADMIN_HEADERS = { Origin: CADDY_ADMIN.url } as const
+// "client is not allowed to access from origin ''". Caddy checks it against
+// the admin listen address (127.0.0.1:2019 in dev, the sidecar's own bind
+// address such as 0.0.0.0:2019 in Compose — not the name we dial).
+const ADMIN_HEADERS = { Origin: CADDY_ADMIN.origin } as const
 
 /**
  * Stop Caddy instances an earlier backend spawned but never shut down (killed
@@ -79,6 +82,8 @@ export interface PreviewRouteRequest {
   // Optional override of the port Caddy dials. When using Docker-published
   // host ports, this differs from `port` (the in-container dev-server port).
   upstreamPort?: number
+  // Host header sent upstream; defaults to `<upstreamHost>:<dial port>`.
+  hostHeader?: string
 }
 
 /**
@@ -91,11 +96,23 @@ export class CaddyManager {
   private child: ChildProcess | null = null
   private status: CaddyStatus = { kind: 'down', reason: 'admin_unreachable' }
   private bootPromise: Promise<CaddyStatus> | null = null
+  /** Client ranges refused by the app route (the sandbox network's subnets). */
+  private appDenyRanges: string[] = []
+  /** Preview routes we want in Caddy, re-applied if it loses its config. */
+  private wanted = new Map<string, PreviewRouteRequest>()
+  private watchTimer: NodeJS.Timeout | null = null
+  private healing: Promise<void> | null = null
+  private warnedRefused = false
 
   constructor(private readonly opts: CaddyManagerOptions = {}) {}
 
   getStatus(): CaddyStatus {
     return this.status
+  }
+
+  /** Set before boot(): clients in these ranges never reach the app route. */
+  setAppDenyRanges(ranges: string[]): void {
+    this.appDenyRanges = ranges
   }
 
   /**
@@ -115,7 +132,16 @@ export class CaddyManager {
       this.status = ready
         ? { kind: 'ready' }
         : { kind: 'down', reason: 'admin_unreachable', detail: `external Caddy not reachable at ${ADMIN_URL}` }
-      if (this.status.kind === 'ready') await this.postBaseConfig()
+      if (this.status.kind === 'ready') {
+        await this.postBaseConfig()
+        console.log(`[caddy] configured  admin=${ADMIN_URL}  http=:${CADDY_HTTP_PORT}`)
+      } else {
+        console.warn(`[caddy] ${this.status.detail}; previews (and, in Compose, the app) are unavailable until it answers — retrying every ${WATCH_INTERVAL_MS / 1000} s`)
+      }
+      // A sidecar restarts on its own schedule and comes back empty: keep
+      // checking it still carries our config, and restore it if not.
+      this.watchTimer = setInterval(() => { void this.heal() }, WATCH_INTERVAL_MS)
+      this.watchTimer.unref?.()
       return this.status
     }
 
@@ -159,7 +185,7 @@ export class CaddyManager {
 
     // Pipe the base config in via stdin so we don't need a Caddyfile on disk.
     if (child.stdin) {
-      child.stdin.end(JSON.stringify(baseConfig()))
+      child.stdin.end(JSON.stringify(baseConfig(process.env, this.appDenyRanges)))
     }
 
     this.child = child
@@ -187,6 +213,10 @@ export class CaddyManager {
           signal: AbortSignal.timeout(500),
         })
         if (res.ok) return true
+        if (res.status === 403 && !this.warnedRefused) {
+          this.warnedRefused = true
+          console.warn(`[caddy] admin API at ${ADMIN_URL} refused us (${(await res.text()).trim().slice(0, 200)}): the Origin we send is ${ADMIN_HEADERS.Origin}, which must match Caddy's admin listen address (CADDY_ADMIN / CADDY_ADMIN_LISTEN)`)
+        }
       } catch {
         // ignore — Caddy not up yet
       }
@@ -203,7 +233,7 @@ export class CaddyManager {
       const res = await fetch(`${ADMIN_URL}/load`, {
         method: 'POST',
         headers: { ...ADMIN_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify(baseConfig()),
+        body: JSON.stringify(baseConfig(process.env, this.appDenyRanges)),
       })
       if (!res.ok) {
         console.warn(`[caddy] base config POST failed: ${res.status} ${await res.text()}`)
@@ -221,8 +251,14 @@ export class CaddyManager {
    * a duplicate @id; we DELETE first to be safe).
    */
   async addRoute(req: PreviewRouteRequest): Promise<boolean> {
-    if (this.status.kind !== 'ready') return false
     const id = routeId(req.sessionId, req.port)
+    // Remembered even while Caddy is down: applied once it's back.
+    this.wanted.set(id, req)
+    if (this.status.kind !== 'ready') return false
+    return this.putRoute(id, req)
+  }
+
+  private async putRoute(id: string, req: PreviewRouteRequest): Promise<boolean> {
     // DELETE first so re-registration after a container IP change works.
     await this.deleteById(id, { silent: true })
     try {
@@ -253,6 +289,7 @@ export class CaddyManager {
    * not the route exists.
    */
   async removeRoute(sessionId: string, port: number): Promise<boolean> {
+    this.wanted.delete(routeId(sessionId, port))
     if (this.status.kind !== 'ready') return false
     return this.deleteById(routeId(sessionId, port), {})
   }
@@ -263,6 +300,7 @@ export class CaddyManager {
    * API doesn't support wildcard deletion.
    */
   async removeSession(sessionId: string): Promise<number> {
+    for (const [id, r] of this.wanted) if (r.sessionId === sessionId) this.wanted.delete(id)
     if (this.status.kind !== 'ready') return 0
     try {
       const res = await fetch(
@@ -305,6 +343,37 @@ export class CaddyManager {
     }
   }
 
+  /**
+   * External Caddy only: if it lost our config (restarted) or only now
+   * answers, load the base config and every wanted route again.
+   */
+  async heal(): Promise<void> {
+    if (this.healing) return this.healing
+    this.healing = (async () => {
+      let present: boolean
+      try {
+        const res = await fetch(`${ADMIN_URL}/id/${FALLBACK_ROUTE_ID}`, { headers: ADMIN_HEADERS, signal: AbortSignal.timeout(2000) })
+        if (res.status === 403 && !this.warnedRefused) {
+          this.warnedRefused = true
+          console.warn(`[caddy] admin API refused us: the Origin we send is ${ADMIN_HEADERS.Origin}, which must match Caddy's admin listen address`)
+        }
+        if (!res.ok && res.status !== 404) return // unreachable or refusing: try again later
+        present = res.ok
+      } catch {
+        if (this.status.kind === 'ready') {
+          this.status = { kind: 'down', reason: 'admin_unreachable', detail: `external Caddy not reachable at ${ADMIN_URL}` }
+        }
+        return
+      }
+      if (present && this.status.kind === 'ready') return
+      console.log(`[caddy] ${present ? 'reachable again' : 'has no sgent config (restarted?)'}; restoring it and ${this.wanted.size} preview route(s)`)
+      this.status = { kind: 'ready' }
+      await this.postBaseConfig()
+      for (const [id, req] of this.wanted) await this.putRoute(id, req)
+    })().finally(() => { this.healing = null })
+    return this.healing
+  }
+
   /** Prometheus text from the admin API (preview request counters), or null. */
   async metrics(): Promise<string | null> {
     if (this.status.kind !== 'ready') return null
@@ -317,6 +386,8 @@ export class CaddyManager {
   }
 
   async shutdown(): Promise<void> {
+    if (this.watchTimer) clearInterval(this.watchTimer)
+    this.watchTimer = null
     if (this.child && !this.child.killed) {
       this.child.kill('SIGTERM')
       // Wait briefly for clean exit; force-kill if it doesn't go.

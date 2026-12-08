@@ -284,7 +284,9 @@ export class SessionManager {
   async delete(id: string): Promise<boolean> {
     const p = this.opts.persistence
     let existedInDb = false
+    let legacySnapshot: string | null = null
     if (p) {
+      legacySnapshot = p.sessions.get(id)?.snapshotPath ?? null
       existedInDb = p.sessions.delete(id)
     }
     const ms = this.sessions.get(id)
@@ -294,12 +296,12 @@ export class SessionManager {
       this.sessions.delete(id)
       this.hydrated.delete(id)
       this.opts.fanout.clear(id)
-      if (ms?.ctx) {
-        try {
-          await this.opts.orchestrator.endSession(id)
-        } catch {
-          // best effort
-        }
+      // Container, workspace volume and legacy snapshot — also for sessions
+      // that are asleep or not loaded since a restart (their volumes leaked).
+      try {
+        await this.opts.orchestrator.destroySession(id, legacySnapshot)
+      } catch {
+        // best effort
       }
       // Drop any preview routes Caddy may have for this session.
       void this.opts.caddy?.removeSession(id)
@@ -308,12 +310,6 @@ export class SessionManager {
     return false
   }
 
-  /**
-   * Register a Caddy route for a preview server. Prefers Docker-published
-   * host port mapping (works on macOS + Linux) and falls back to the
-   * container's bridge IP if no mapping was set up (Linux-only path,
-   * matches the v0.4 plan).
-   */
   /** Persist which ports have live previews, so routes can be replayed after a backend restart. */
   private setPreviewPort(id: string, ms: ManagedSession, port: number, live: boolean): void {
     const ports = ms.state.previewPorts ?? []
@@ -322,24 +318,15 @@ export class SessionManager {
     this.opts.persistence?.sessions.updateState(id, ms.state, ms.lastTurnAt)
   }
 
+  /** Register a Caddy route for a preview server (address: orchestrator.getPreviewUpstream). */
   private async registerPreviewRoute(sessionId: string, port: number): Promise<void> {
     const caddy = this.opts.caddy
     if (!caddy) return
-    const hostPort = this.opts.orchestrator.getPreviewHostPort(sessionId, port)
-    if (hostPort !== undefined) {
-      await caddy.addRoute({
-        sessionId,
-        port,
-        // 127.0.0.1 is the only loopback Docker binds published ports to in
-        // our config; the path-strip handler still sees the original port.
-        upstreamHost: '127.0.0.1',
-        upstreamPort: hostPort,
-      })
-      return
-    }
-    const ip = this.opts.orchestrator.getContainerIp(sessionId)
-    const upstreamHost = ip && ip.length > 0 ? ip : '127.0.0.1'
-    await caddy.addRoute({ sessionId, port, upstreamHost })
+    // No live container: keep a route anyway (loopback), as before; it starts
+    // working once the session's container is back and the route is replayed.
+    const up = this.opts.orchestrator.getPreviewUpstream(sessionId, port)
+      ?? { host: '127.0.0.1', port, hostHeader: `127.0.0.1:${port}` }
+    await caddy.addRoute({ sessionId, port, upstreamHost: up.host, upstreamPort: up.port, hostHeader: up.hostHeader })
   }
 
   abort(id: string): boolean {
@@ -369,6 +356,33 @@ export class SessionManager {
     if (p) p.sessions.setTitle(id, cleanTitle)
     this.opts.fanout.publish(id, { type: 'session:renamed', sessionId: id, title: cleanTitle })
     return true
+  }
+
+  /**
+   * Clear chat: forget the conversation (stored messages and the agent's
+   * context) but keep everything else — files, sandbox, dev servers,
+   * previews, title, permission mode and cost totals. Refused while a turn
+   * runs. Open pages are told so they empty their chat.
+   */
+  async clearChat(id: string): Promise<'ok' | 'not_found' | 'in_flight'> {
+    const ms = await this.hydrate(id)
+    if (!ms) return 'not_found'
+    if (this.inFlight.has(id)) return 'in_flight'
+    const p = this.opts.persistence
+    if (p) p.messages.deleteForSession(id)
+    ms.core.messages = []
+    ms.persistedFrom = 0
+    // A fresh context: compression failures were about the old one.
+    ms.core.circuitBreakers = { compressionFailures: 0, retryFailures: {}, loopHashes: {} }
+    if (ms.state.circuitBreakers) {
+      ms.state.circuitBreakers = { compressionFailures: 0, retryFailures: {} }
+      p?.sessions.updateState(id, ms.state, ms.lastTurnAt)
+    }
+    // Everything published so far belongs to the old conversation: a page
+    // that (re)loads must not replay it as chat.
+    ms.history = []
+    ms.historyEventId = this.opts.fanout.publish(id, { type: 'session:cleared', sessionId: id })
+    return 'ok'
   }
 
   /** Update the permission mode for a session mid-conversation. */
@@ -773,8 +787,11 @@ export class SessionManager {
     // A message attached the container meanwhile; it adopts and replays itself.
     if (ms.ctx || this.inFlight.has(id)) return
     if (!ctx) {
-      // The container is gone (e.g. Docker restarted): nothing is serving,
-      // and the workspace went with it, so there is nothing to restart.
+      // The container is gone (Docker restarted, `make down`, a stopped one
+      // replaced). The workspace volume normally survives: the session is
+      // then asleep, and the next visit wakes it and restarts its dev servers.
+      if (await this.opts.orchestrator.markAsleepIfVolume(id)) return
+      // Volume gone too: nothing is serving and there is nothing to restart.
       for (const port of ports) this.setPreviewPort(id, ms, port, false)
       if (ms.state.devServers?.length) {
         ms.state.devServers = []

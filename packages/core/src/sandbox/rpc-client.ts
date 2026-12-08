@@ -74,13 +74,15 @@ export class SandboxRpcClientImpl implements SandboxRpcClient {
     this.pending.clear()
   }
 
+  /** `token` is the sandbox's SGENT_RPC_TOKEN; the agent refuses connections without it. */
   static connect(
     host: string,
     port: number,
     timeoutMs: number = CONNECT_TIMEOUT_MS,
+    token?: string,
   ): Promise<SandboxRpcClientImpl> {
     return new Promise((resolveConnect, rejectConnect) => {
-      const ws = new WebSocket(`ws://${host}:${port}`)
+      const ws = new WebSocket(`ws://${host}:${port}`, token ? { headers: { Authorization: `Bearer ${token}` } } : {})
       const timer = setTimeout(() => {
         ws.terminate()
         rejectConnect(new Error(`RPC connect timeout to ${host}:${port}`))
@@ -93,6 +95,8 @@ export class SandboxRpcClientImpl implements SandboxRpcClient {
         clearTimeout(timer)
         rejectConnect(err)
       })
+      // A refused handshake can emit more than one error; never leave one unhandled.
+      ws.on('error', () => {})
     })
   }
 

@@ -5,6 +5,7 @@ import Docker from 'dockerode'
 
 export interface WarmContainer {
   id: string
+  /** Published RPC port; 0 in network mode. */
   hostPort: number
 }
 
@@ -12,6 +13,8 @@ export interface PoolOptions {
   size: number
   image: string
   instanceId: string
+  /** Join this Docker network instead of publishing ports (network mode). */
+  network?: string | undefined
   docker: Docker
   memoryBytes: number
   nanoCpus: number
@@ -102,6 +105,7 @@ export class ContainerPool {
   private async startWarm(): Promise<WarmContainer> {
     const docker = this.opts.docker
     const name = `sgent-warm-${randomBytes(4).toString('hex')}`
+    const network = this.opts.network
 
     const container = await docker.createContainer({
       Image: this.opts.image,
@@ -111,9 +115,14 @@ export class ContainerPool {
         'sgent.role': 'warm',
         'sgent.instance': this.opts.instanceId,
       },
-      ExposedPorts: { '7700/tcp': {} },
+      // Warm containers are never connected to, only replaced; the token
+      // just lets their RPC agent start, and nobody else drive it.
+      Env: [`SGENT_RPC_TOKEN=${randomBytes(32).toString('hex')}`, ...(network ? ['RPC_HOST=0.0.0.0'] : [])],
+      ...(network ? {} : { ExposedPorts: { '7700/tcp': {} } }),
       HostConfig: {
-        PortBindings: { '7700/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }] },
+        ...(network
+          ? { NetworkMode: network }
+          : { PortBindings: { '7700/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }] } }),
         Memory: this.opts.memoryBytes,
         NanoCpus: this.opts.nanoCpus,
         SecurityOpt: ['no-new-privileges'],
@@ -124,6 +133,7 @@ export class ContainerPool {
 
     try {
       await container.start()
+      if (network) return { id: container.id, hostPort: 0 }
       const info = await container.inspect()
       const portInfo = info.NetworkSettings.Ports['7700/tcp']
       const portStr = portInfo?.[0]?.HostPort

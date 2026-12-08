@@ -43,13 +43,17 @@ interface SessionSlice {
   pendingPrompt: PermissionPromptDto | null
   status: 'idle' | 'streaming' | 'error'
   refreshList: () => Promise<void>
-  selectSession: (id: string) => Promise<void>
+  /** Resolves false when the session doesn't exist. */
+  selectSession: (id: string) => Promise<boolean>
   newSession: (title?: string) => Promise<string>
   sendMessage: (content: string) => Promise<void>
   abort: () => void
   decidePermission: (decision: PermissionDecision, pattern?: string) => void
   renameSession: (id: string, title: string) => Promise<void>
   deleteSession: (id: string) => Promise<string | null>
+  /** Forget the conversation; files, sandbox and previews stay. */
+  clearChat: (id: string) => Promise<boolean>
+  setPermissionMode: (mode: SessionDto['permissionMode']) => Promise<void>
 }
 
 // ── PTY ───────────────────────────────────────────────────────────────────────
@@ -82,7 +86,7 @@ interface FilesSlice {
 }
 
 export type PreviewStatus = 'empty' | 'loading' | 'loaded' | 'error' | 'crashed'
-export type CenterTab = 'editor' | 'preview' | 'split'
+export type CenterTab = 'preview' | 'code' | 'terminal'
 
 interface PreviewSlice {
   preview: {
@@ -189,7 +193,7 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   async selectSession(id) {
-    if (get().current?.id === id) return
+    if (get().current?.id === id) return true
 
     // Grab a token before the first await. If a concurrent call increments
     // selectToken, we detect staleness after each await and bail out.
@@ -198,10 +202,10 @@ export const useStore = create<Store>((set, get) => ({
     wsCleanups = []
 
     const res = await fetch(`/api/sessions/${id}`)
-    if (myToken !== selectToken) return   // superseded by a newer selectSession call
-    if (!res.ok) { get().addToast('Session not found', 'error'); return }
+    if (myToken !== selectToken) return true   // superseded by a newer selectSession call
+    if (!res.ok) { get().addToast('Session not found', 'error'); return false }
     const s = await res.json() as SessionDetailDto
-    if (myToken !== selectToken) return   // check again after second await
+    if (myToken !== selectToken) return true   // check again after second await
     const historyEvents = historyEventsFromMessages(s.messages ?? [])
     set({
       current: s as unknown as SessionDto,
@@ -214,7 +218,7 @@ export const useStore = create<Store>((set, get) => ({
       terminals: [],
       activePtyId: null,
       preview: { url: null, port: null, status: 'empty', unread: false, lastReason: null },
-      centerTab: 'editor',
+      centerTab: 'preview',
     })
 
     // Connect from 0 so buffered preview events still restore the preview
@@ -254,6 +258,8 @@ export const useStore = create<Store>((set, get) => ({
 
     wsClient.disconnect()
     wsClient.connect(id)
+    // Opening a session can wake it; refresh the sidebar's statuses shortly after.
+    setTimeout(() => { if (myToken === selectToken) void get().refreshList() }, 4000)
 
     wsCleanups.push(wsClient.on('agent', (ev) => {
       const event = agentEventFromWire(ev)
@@ -271,6 +277,7 @@ export const useStore = create<Store>((set, get) => ({
       set((st) => ({ events: [...st.events, event] }))
       if (event.type === 'terminal') {
         set({ status: 'idle' })
+        void get().refreshList() // status and order in the sidebar
         const reason = event.reason as { type?: string } | undefined
         if (reason?.type === 'compression_circuit_open') {
           get().addToast(
@@ -352,12 +359,17 @@ export const useStore = create<Store>((set, get) => ({
         return { terminals, activePtyId }
       })
     }))
+    wsCleanups.push(wsClient.on('session:cleared', (ev) => {
+      if (inHistory(ev) || get().current?.id !== ev.sessionId) return
+      set({ events: [], pendingPrompt: null })
+    }))
     wsCleanups.push(wsClient.on('session:renamed', (ev) => {
       set((st) => ({
         sessions: st.sessions.map((s) => s.id === ev.sessionId ? { ...s, title: ev.title } : s),
         current: st.current?.id === ev.sessionId ? { ...st.current, title: ev.title } : st.current,
       }))
     }))
+    return true
   },
 
   async newSession(title) {
@@ -419,10 +431,52 @@ export const useStore = create<Store>((set, get) => ({
     const remaining = get().sessions.filter((s) => s.id !== id)
     set({ sessions: remaining })
     if (get().current?.id === id) {
-      set({ current: null, events: [], pendingPrompt: null, status: 'idle' })
+      wsCleanups.forEach((fn) => fn())
+      wsCleanups = []
+      selectToken++
+      set({
+        current: null, events: [], pendingPrompt: null, status: 'idle',
+        tree: {}, openFiles: [], activeFile: null, terminals: [], activePtyId: null,
+        preview: { url: null, port: null, status: 'empty', unread: false, lastReason: null },
+      })
       wsClient.disconnect()
     }
     return remaining[0]?.id ?? null
+  },
+
+  async clearChat(id) {
+    try {
+      const res = await fetch(`/api/sessions/${id}/clear`, { method: 'POST' })
+      if (res.status === 409) {
+        get().addToast('Stop the agent before clearing the chat.', 'error')
+        return false
+      }
+      if (!res.ok) { get().addToast('Failed to clear the chat', 'error'); return false }
+    } catch {
+      get().addToast('Failed to clear the chat', 'error')
+      return false
+    }
+    if (get().current?.id === id) set({ events: [], pendingPrompt: null })
+    get().addToast('Chat cleared. Files and previews are kept.')
+    return true
+  },
+
+  async setPermissionMode(mode) {
+    const cur = get().current
+    if (!cur) return
+    const prev = cur.permissionMode
+    set({ current: { ...cur, permissionMode: mode } })
+    try {
+      const res = await fetch(`/api/sessions/${cur.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ permissionMode: mode }),
+      })
+      if (!res.ok) throw new Error(String(res.status))
+    } catch {
+      set((st) => ({ current: st.current?.id === cur.id ? { ...st.current, permissionMode: prev } : st.current }))
+      get().addToast('Failed to change the permission mode', 'error')
+    }
   },
 
   decidePermission(decision, pattern) {
@@ -628,7 +682,7 @@ export const useStore = create<Store>((set, get) => ({
 
   // ── Preview ──
   preview: { url: null, port: null, status: 'empty', unread: false, lastReason: null },
-  centerTab: 'editor',
+  centerTab: 'preview',
 
   setCenterTab(tab) {
     set((st) => ({
@@ -651,9 +705,9 @@ export const useStore = create<Store>((set, get) => ({
         unread: st.centerTab !== 'preview',
         lastReason: null,
       },
-      // Auto-switch to the preview tab the first time a session opens a port.
-      // If the user has explicitly picked split, leave them there.
-      centerTab: st.centerTab === 'editor' ? 'preview' : st.centerTab,
+      // Show the preview when a server comes up — unless the user is typing
+      // in a terminal.
+      centerTab: st.centerTab === 'code' ? 'preview' : st.centerTab,
     }))
   },
 

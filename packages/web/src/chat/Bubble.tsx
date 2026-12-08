@@ -4,24 +4,34 @@ import type { Components } from 'react-markdown'
 const mdComponents: Components = {
   code({ children, className }) {
     if (className?.startsWith('language-')) {
-      return (
-        <code className="block bg-neutral-950 text-green-400 text-xs p-3 rounded overflow-x-auto font-mono my-2">
-          {children}
-        </code>
-      )
+      return <code className="block font-mono text-[12.5px] leading-relaxed text-fg">{children}</code>
     }
-    return <code className="bg-neutral-800 text-blue-300 text-xs px-1 rounded font-mono">{children}</code>
+    return <code className="font-mono text-[12.5px] text-signal/90 bg-white/[0.05] border border-white/[0.06] px-1 py-px rounded-[5px]">{children}</code>
   },
-  pre({ children }) { return <pre className="overflow-x-auto">{children}</pre> },
-  p({ children }) { return <p className="mb-2 last:mb-0">{children}</p> },
-  ul({ children }) { return <ul className="list-disc list-inside mb-2 space-y-0.5">{children}</ul> },
-  ol({ children }) { return <ol className="list-decimal list-inside mb-2 space-y-0.5">{children}</ol> },
+  pre({ children }) {
+    return <pre className="my-3 overflow-x-auto rounded-xl bg-ink-950 border border-white/[0.06] px-4 py-3">{children}</pre>
+  },
+  p({ children }) { return <p className="mb-3 last:mb-0">{children}</p> },
+  ul({ children }) { return <ul className="mb-3 last:mb-0 space-y-1 pl-5 list-disc marker:text-fg-faint">{children}</ul> },
+  ol({ children }) { return <ol className="mb-3 last:mb-0 space-y-1 pl-5 list-decimal marker:text-fg-faint">{children}</ol> },
+  h1({ children }) { return <h3 className="mt-4 mb-2 text-[15px] font-semibold text-fg">{children}</h3> },
+  h2({ children }) { return <h3 className="mt-4 mb-2 text-[15px] font-semibold text-fg">{children}</h3> },
+  h3({ children }) { return <h4 className="mt-3 mb-1.5 text-[14px] font-semibold text-fg">{children}</h4> },
+  strong({ children }) { return <strong className="font-semibold text-fg">{children}</strong> },
   a({ href, children }) {
-    return <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 underline">{children}</a>
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer" className="text-signal underline decoration-signal/35 underline-offset-[3px] hover:decoration-signal break-all">
+        {children}
+      </a>
+    )
   },
+  blockquote({ children }) { return <blockquote className="my-3 border-l-2 border-white/10 pl-3 text-fg-muted">{children}</blockquote> },
+  table({ children }) { return <div className="my-3 overflow-x-auto"><table className="text-[13px] border-collapse">{children}</table></div> },
+  th({ children }) { return <th className="text-left font-medium text-fg px-3 py-1.5 border-b border-white/10">{children}</th> },
+  td({ children }) { return <td className="px-3 py-1.5 border-b border-white/[0.05] text-fg-muted">{children}</td> },
 }
 
-// Lazy-loaded to keep initial bundle lean
+// Lazy-loaded to keep the initial bundle lean.
 const Md = lazy(async () => {
   const [{ default: ReactMarkdown }, { default: remarkGfm }] = await Promise.all([
     import('react-markdown'),
@@ -33,12 +43,10 @@ const Md = lazy(async () => {
   return { default: C }
 })
 
-// ── Bubbles ───────────────────────────────────────────────────────────────────
-
 export function UserBubble({ text }: { text: string }) {
   return (
-    <div className="flex justify-end mb-3">
-      <div className="max-w-[80%] bg-blue-600 text-white text-sm px-3 py-2 rounded-2xl rounded-tr-sm whitespace-pre-wrap break-words">
+    <div className="flex justify-end mt-2 mb-5 animate-rise">
+      <div className="max-w-[85%] rounded-2xl rounded-br-md bg-ink-800 border border-white/[0.07] px-4 py-2.5 text-[14px] leading-relaxed text-fg whitespace-pre-wrap break-words">
         {text}
       </div>
     </div>
@@ -46,16 +54,13 @@ export function UserBubble({ text }: { text: string }) {
 }
 
 export function AssistantBubble({ text, streaming }: { text: string; streaming: boolean }) {
+  if (!text && !streaming) return null
   return (
-    <div className="flex justify-start mb-3">
-      <div className="max-w-[90%] text-neutral-200 text-sm leading-relaxed">
-        <Suspense fallback={<span className="whitespace-pre-wrap">{text}</span>}>
-          <Md text={text} />
-        </Suspense>
-        {streaming && (
-          <span className="inline-block w-0.5 h-3.5 bg-neutral-400 ml-0.5 animate-pulse align-middle" />
-        )}
-      </div>
+    <div className="mb-4 text-[14px] leading-[1.7] text-fg/90">
+      <Suspense fallback={<span className="whitespace-pre-wrap">{text}</span>}>
+        <Md text={text} />
+      </Suspense>
+      {streaming && <span className="inline-block w-[7px] h-[15px] ml-0.5 -mb-[2px] rounded-[2px] bg-signal animate-breathe" aria-hidden="true" />}
     </div>
   )
 }

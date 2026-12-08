@@ -3,14 +3,17 @@
 // disk, because hot-reloading routes by ID is dramatically simpler than
 // parsing-and-rewriting Caddyfile text.
 
-import { previewHostname } from '@sgent/core'
+import { previewHostname, publicUrlFromEnv } from '@sgent/core'
 
 /**
  * Caddy admin endpoint. `CADDY_ADMIN_URL` (documented in .env.example; e.g. a
  * Compose sidecar at http://caddy:2019) overrides http://127.0.0.1:2019.
- * `listen` is what Caddy binds; `url` is what the backend calls.
+ * `url` is what the backend calls; `listen` is what Caddy binds, from
+ * `CADDY_ADMIN_LISTEN` when set (a sidecar binds its own interfaces, e.g.
+ * 0.0.0.0:2019, not the name the backend dials). `origin` goes in every
+ * admin request's Origin header: Caddy 2.11 only accepts its listen address.
  */
-export function adminFromEnv(raw: string | undefined): { url: string; listen: string } {
+export function adminFromEnv(raw: string | undefined, listenRaw?: string): { url: string; listen: string; origin: string } {
   let u: URL
   try {
     u = new URL(raw?.trim() || 'http://127.0.0.1:2019')
@@ -19,16 +22,18 @@ export function adminFromEnv(raw: string | undefined): { url: string; listen: st
   }
   // Keep the admin API on loopback for the default host name.
   const host = u.hostname === 'localhost' ? '127.0.0.1' : u.hostname
-  const listen = `${host}:${u.port || '2019'}`
-  return { listen, url: `http://${listen}` }
+  const dial = `${host}:${u.port || '2019'}`
+  const listen = listenRaw?.trim() || dial
+  return { listen, url: `http://${dial}`, origin: `http://${listen}` }
 }
 
-export const CADDY_ADMIN = adminFromEnv(process.env['CADDY_ADMIN_URL'])
+export const CADDY_ADMIN = adminFromEnv(process.env['CADDY_ADMIN_URL'], process.env['CADDY_ADMIN_LISTEN'])
 export const CADDY_ADMIN_PORT = Number(CADDY_ADMIN.listen.slice(CADDY_ADMIN.listen.lastIndexOf(':') + 1))
 /** Preview listener port. `CADDY_HTTP_PORT` (documented in .env.example) overrides 8080. */
 export const CADDY_HTTP_PORT = httpPortFromEnv(process.env['CADDY_HTTP_PORT'])
 export const CADDY_SERVER_NAME = 'sgent_previews'
 export const FALLBACK_ROUTE_ID = 'sgent_fallback'
+export const APP_ROUTE_ID = 'sgent_app'
 
 export function httpPortFromEnv(raw: string | undefined): number {
   const n = raw === undefined || raw.trim() === '' ? NaN : Number(raw)
@@ -76,14 +81,38 @@ export function errorRoute(): Record<string, unknown> {
 }
 
 /**
- * Base Caddy config: one HTTP server on CADDY_HTTP_PORT with only the 404 fallback.
- * Routes get appended/removed via the admin API as sessions emit
- * preview:available / preview:unavailable events.
- *
- * Admin endpoint is bound to 127.0.0.1 — never expose this to the internet,
- * it's effectively a remote-control API for the whole server.
+ * The app itself behind Caddy (Compose): requests for the public host go to
+ * the backend, which serves the UI, /api and /ws (Caddy proxies WebSocket
+ * upgrades as is). Set by `SGENT_APP_UPSTREAM` (e.g. `server:8787`); the host
+ * comes from `SGENT_PUBLIC_URL` (default localhost). Unset in `make dev`,
+ * where Vite serves the UI.
  */
-export function baseConfig(): Record<string, unknown> {
+export function appRoute(env: NodeJS.ProcessEnv = process.env, denyRanges: string[] = []): Record<string, unknown> | null {
+  const upstream = env['SGENT_APP_UPSTREAM']?.trim()
+  if (!upstream) return null
+  const host = publicUrlFromEnv(env)?.hostname ?? 'localhost'
+  // localhost and 127.0.0.1 are the same machine; accept both.
+  const hosts = host === 'localhost' ? ['localhost', '127.0.0.1'] : [host]
+  return {
+    '@id': APP_ROUTE_ID,
+    // Caddy also sits on the sandbox network (to reach previews). Requests
+    // from there must not get the app: sandbox code could otherwise call the
+    // Sgent API with `Host: localhost`. They fall through to the 404.
+    match: [{ host: hosts, ...(denyRanges.length ? { not: [{ remote_ip: { ranges: denyRanges } }] } : {}) }],
+    handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: upstream }] }],
+  }
+}
+
+/**
+ * Base Caddy config: one HTTP server on CADDY_HTTP_PORT with the app route
+ * (Compose only) and the 404 fallback. Routes get added/removed via the admin
+ * API as sessions emit preview:available / preview:unavailable events.
+ *
+ * The admin endpoint is effectively a remote-control API for the whole
+ * server: loopback in `make dev`; in Compose only reachable on Docker networks.
+ */
+export function baseConfig(env: NodeJS.ProcessEnv = process.env, appDenyRanges: string[] = []): Record<string, unknown> {
+  const app = appRoute(env, appDenyRanges)
   return {
     admin: {
       listen: CADDY_ADMIN.listen,
@@ -98,8 +127,9 @@ export function baseConfig(): Record<string, unknown> {
         servers: {
           [CADDY_SERVER_NAME]: {
             listen: [`:${CADDY_HTTP_PORT}`],
-            // Preview routes are inserted at index 0, so this stays last.
-            routes: [fallbackRoute()],
+            // Preview routes are inserted at index 0, so these stay last:
+            // previews first (their hosts are specific), then the app, then 404.
+            routes: [...(app ? [app] : []), fallbackRoute()],
             errors: { routes: [errorRoute()] },
             // Preview routes match on hostnames, which would otherwise make
             // Caddy provision certificates and serve TLS on this plain-HTTP port.
@@ -123,6 +153,10 @@ export interface PreviewRouteInput {
   // host ports, this differs from `port` (host:random → container:3000).
   // Defaults to `port` when not supplied.
   upstreamPort?: number
+  // Host header the dev server sees. Defaults to `<upstreamHost>:<dialPort>`.
+  // Set to a loopback address when dialling a container name: Vite and
+  // others reject requests for hostnames they don't know.
+  hostHeader?: string
 }
 
 /**
@@ -160,7 +194,7 @@ export function previewRoute(input: PreviewRouteInput): Record<string, unknown> 
         headers: {
           request: {
             set: {
-              Host: [`${upstreamHost}:${dialPort}`],
+              Host: [input.hostHeader ?? `${upstreamHost}:${dialPort}`],
               'X-Forwarded-Host': ['{http.request.host}'],
             },
           },

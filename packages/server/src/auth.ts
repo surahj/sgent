@@ -39,18 +39,71 @@ function hashPassword(password: string, secret: Buffer): Buffer {
   return createHmac('sha256', secret).update(password, 'utf8').digest()
 }
 
+/** Startup refused: the auth settings would expose an instance without a password. */
+export class AuthConfigError extends Error {}
+
+const isLoopbackHost = (h: string): boolean => {
+  const host = h.replace(/^\[|\]$/g, '').toLowerCase()
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host)
+}
+
+/**
+ * Why this instance can be reached from other machines, or null. Checked:
+ * SGENT_PUBLIC_URL (the address users open) and SGENT_BIND (the host address
+ * Compose publishes the port on). Not HOST: in Compose the server binds
+ * 0.0.0.0 inside its container and is only published via Caddy.
+ */
+function exposure(env: NodeJS.ProcessEnv): string | null {
+  const raw = env['SGENT_PUBLIC_URL']?.trim()
+  if (raw) {
+    let url: URL
+    try {
+      url = new URL(raw)
+    } catch {
+      throw new AuthConfigError(`SGENT_PUBLIC_URL=${raw} is not a URL (expected e.g. http://localhost:3000).`)
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new AuthConfigError(`SGENT_PUBLIC_URL=${raw} must be an http:// or https:// URL.`)
+    }
+    if (!isLoopbackHost(url.hostname)) return `SGENT_PUBLIC_URL=${raw}`
+  }
+  const bind = env['SGENT_BIND']?.trim()
+  if (bind && !isLoopbackHost(bind)) return `SGENT_BIND=${bind}`
+  return null
+}
+
 export async function resolveAuth(env: NodeJS.ProcessEnv, dataDir: string): Promise<AuthMode> {
   const explicit = env['SGENT_AUTH']
   const password = env['SGENT_PASSWORD']
 
   if (explicit === 'none') return { kind: 'none' }
   if (!password) {
-    // No password set, no explicit mode → default to none for localhost dev.
+    // No password: fine on this machine only. Anyone who can reach the app
+    // can run commands in its sandboxes, so refuse to start when it's
+    // reachable from elsewhere, unless no-auth was asked for explicitly.
+    const reason = exposure(env)
+    if (reason) {
+      throw new AuthConfigError(
+        `${reason} makes Sgent reachable from other machines, and no password is set. `
+        + 'Set SGENT_PASSWORD in .env to require one, or set SGENT_AUTH=none to run without a password anyway '
+        + '(only on a network you trust).',
+      )
+    }
     return { kind: 'none' }
   }
 
   const secret = await loadOrCreateSecret(`${dataDir}/auth.key`)
   return { kind: 'password', passwordHash: hashPassword(password, secret), secret }
+}
+
+/** Mark the session cookie Secure when the app is served over https. */
+export function cookieSecure(env: NodeJS.ProcessEnv): boolean {
+  if (env['SGENT_TLS'] === '1') return true
+  try {
+    return new URL(env['SGENT_PUBLIC_URL']?.trim() ?? '').protocol === 'https:'
+  } catch {
+    return false
+  }
 }
 
 /**

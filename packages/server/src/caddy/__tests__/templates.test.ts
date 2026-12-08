@@ -9,6 +9,8 @@ import {
   fallbackRoute,
   httpPortFromEnv,
   adminFromEnv,
+  APP_ROUTE_ID,
+  appRoute,
   previewRoute,
   routeId,
 } from '../templates.js'
@@ -26,10 +28,18 @@ describe('httpPortFromEnv', () => {
 
 describe('adminFromEnv', () => {
   it('defaults to loopback 2019 and honours CADDY_ADMIN_URL', () => {
-    expect(adminFromEnv(undefined)).toEqual({ url: 'http://127.0.0.1:2019', listen: '127.0.0.1:2019' })
-    expect(adminFromEnv('http://localhost:2020')).toEqual({ url: 'http://127.0.0.1:2020', listen: '127.0.0.1:2020' })
-    expect(adminFromEnv('http://caddy:2019/')).toEqual({ url: 'http://caddy:2019', listen: 'caddy:2019' })
-    expect(adminFromEnv('not a url')).toEqual({ url: 'http://127.0.0.1:2019', listen: '127.0.0.1:2019' })
+    const loop = { url: 'http://127.0.0.1:2019', listen: '127.0.0.1:2019', origin: 'http://127.0.0.1:2019' }
+    expect(adminFromEnv(undefined)).toEqual(loop)
+    expect(adminFromEnv('http://localhost:2020')).toEqual({ url: 'http://127.0.0.1:2020', listen: '127.0.0.1:2020', origin: 'http://127.0.0.1:2020' })
+    expect(adminFromEnv('http://caddy:2019/')).toEqual({ url: 'http://caddy:2019', listen: 'caddy:2019', origin: 'http://caddy:2019' })
+    expect(adminFromEnv('not a url')).toEqual(loop)
+  })
+
+  // v1.0 phase 29: Caddy 2.11 rejects an Origin other than its listen
+  // address (403 for Origin http://caddy:2019 when bound to 0.0.0.0:2019).
+  it('a sidecar keeps its own bind address, and the Origin header follows it', () => {
+    expect(adminFromEnv('http://caddy:2019', '0.0.0.0:2019')).toEqual({ url: 'http://caddy:2019', listen: '0.0.0.0:2019', origin: 'http://0.0.0.0:2019' })
+    expect(adminFromEnv(undefined, '  ')).toEqual({ url: 'http://127.0.0.1:2019', listen: '127.0.0.1:2019', origin: 'http://127.0.0.1:2019' })
   })
 })
 
@@ -129,6 +139,19 @@ describe('previewRoute', () => {
     expect(proxy?.upstreams?.[0]?.dial).toBe('172.17.0.2:3000')
   })
 
+  it('sends Host as the dialled address by default, or the given hostHeader', () => {
+    type R = { handle: Array<{ handler: string; upstreams?: Array<{ dial: string }>; headers?: { request?: { set?: { Host?: string[] } } } }> }
+    const proxy = (r: R) => r.handle.find((h) => h.handler === 'reverse_proxy')!
+    const published = proxy(previewRoute({ sessionId: 's1', port: 3000, upstreamHost: '127.0.0.1', upstreamPort: 49002 }) as R)
+    expect(published.upstreams?.[0]?.dial).toBe('127.0.0.1:49002')
+    expect(published.headers?.request?.set?.Host).toEqual(['127.0.0.1:49002'])
+    // Network mode: dial the container by name, but show the dev server a
+    // loopback Host (Vite rejects unknown hostnames).
+    const byName = proxy(previewRoute({ sessionId: 's1', port: 5173, upstreamHost: 'sgent-s1', hostHeader: '127.0.0.1:5173' }) as R)
+    expect(byName.upstreams?.[0]?.dial).toBe('sgent-s1:5173')
+    expect(byName.headers?.request?.set?.Host).toEqual(['127.0.0.1:5173'])
+  })
+
   it('removes X-Frame-Options and Content-Security-Policy on responses', () => {
     const r = previewRoute({ sessionId: 's1', port: 3000, upstreamHost: 'x' }) as {
       handle: Array<{ handler: string; headers?: { response?: { delete?: string[] } } }>
@@ -137,5 +160,48 @@ describe('previewRoute', () => {
     const deletedHeaders = proxy?.headers?.response?.delete ?? []
     expect(deletedHeaders).toContain('X-Frame-Options')
     expect(deletedHeaders).toContain('Content-Security-Policy')
+  })
+})
+
+describe('app route (Compose)', () => {
+  type Routes = Array<Record<string, unknown>>
+  const routesOf = (env: NodeJS.ProcessEnv): Routes =>
+    (baseConfig(env) as { apps: { http: { servers: Record<string, { routes: Routes }> } } }).apps.http.servers[CADDY_SERVER_NAME]!.routes
+
+  it('is absent without SGENT_APP_UPSTREAM (make dev: Vite serves the UI)', () => {
+    expect(appRoute({})).toBeNull()
+    expect(appRoute({ SGENT_APP_UPSTREAM: ' ' })).toBeNull()
+    expect(routesOf({})).toEqual([fallbackRoute()])
+  })
+
+  it('proxies the public host to the backend, before the 404 fallback', () => {
+    const routes = routesOf({ SGENT_APP_UPSTREAM: 'server:8787', SGENT_PUBLIC_URL: 'http://localhost:3000' })
+    expect(routes.map((r) => r['@id'])).toEqual([APP_ROUTE_ID, FALLBACK_ROUTE_ID])
+    expect(routes[0]).toEqual({
+      '@id': APP_ROUTE_ID,
+      match: [{ host: ['localhost', '127.0.0.1'] }],
+      handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: 'server:8787' }] }],
+    })
+  })
+
+  it('matches only the configured host for a hosted install; localhost is the default', () => {
+    expect(appRoute({ SGENT_APP_UPSTREAM: 'server:8787', SGENT_PUBLIC_URL: 'https://sgent.example.com' })!['match']).toEqual([{ host: ['sgent.example.com'] }])
+    expect(appRoute({ SGENT_APP_UPSTREAM: 'server:8787' })!['match']).toEqual([{ host: ['localhost', '127.0.0.1'] }])
+  })
+
+  // v1.0 phase 30: Caddy is on the sandbox network too; its clients must not
+  // reach the app (the Sgent API) with a spoofed Host header.
+  it('refuses clients from the sandbox network ranges', () => {
+    const route = appRoute({ SGENT_APP_UPSTREAM: 'server-control:8787' }, ['172.30.0.0/16', 'fd00:1::/64'])!
+    expect(route['match']).toEqual([{ host: ['localhost', '127.0.0.1'], not: [{ remote_ip: { ranges: ['172.30.0.0/16', 'fd00:1::/64'] } }] }])
+    const routes = (baseConfig({ SGENT_APP_UPSTREAM: 'server-control:8787' }, ['172.30.0.0/16']) as { apps: { http: { servers: Record<string, { routes: Array<Record<string, unknown>> }> } } }).apps.http.servers[CADDY_SERVER_NAME]!.routes
+    expect(routes[0]!['match']).toEqual([{ host: ['localhost', '127.0.0.1'], not: [{ remote_ip: { ranges: ['172.30.0.0/16'] } }] }])
+  })
+
+  it('preview hosts never match the app route', () => {
+    const preview = previewRoute({ sessionId: 's', port: 3000, upstreamHost: 'sgent-s' })
+    const hosts = (appRoute({ SGENT_APP_UPSTREAM: 'server:8787' })!['match'] as Array<{ host: string[] }>)[0]!.host
+    const previewHost = (preview['match'] as Array<{ host?: string[] }>)[0]!.host![0]!
+    expect(hosts).not.toContain(previewHost)
   })
 })

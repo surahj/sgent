@@ -12,3 +12,6 @@ logs/
 # track it — git rewriting a live SQLite file under the server corrupts it.
 packages/server/data/
 
+
+# Development docs (plans, progress, research, PRD): local only.
+dev-docs/

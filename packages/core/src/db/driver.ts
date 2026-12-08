@@ -35,8 +35,14 @@ class BetterSqliteDb implements Db {
   readonly path: string
   private readonly db: Database.Database
 
-  constructor(path: string) {
+  constructor(path: string, readonly = false) {
     this.path = path
+    if (readonly) {
+      // For tools that inspect a live server's DB: no writes, no journal-mode change.
+      this.db = new Database(path, { readonly: true, fileMustExist: true })
+      this.db.pragma('busy_timeout = 5000')
+      return
+    }
     this.db = new Database(path)
     this.db.pragma('journal_mode = WAL')
     this.db.pragma('foreign_keys = ON')
@@ -87,7 +93,7 @@ class BetterSqliteDb implements Db {
  * (placeholder — implementation lives behind a dynamic import gate added in
  * a follow-up); falls through to better-sqlite3 otherwise.
  */
-export function openDb(path: string): Db {
+export function openDb(path: string, opts: { readonly?: boolean } = {}): Db {
   // bun:sqlite gating goes here once Bun is part of the toolchain.
-  return new BetterSqliteDb(path)
+  return new BetterSqliteDb(path, opts.readonly ?? false)
 }

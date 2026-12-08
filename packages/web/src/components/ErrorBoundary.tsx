@@ -13,15 +13,17 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.error) {
       return (
-        <div className="min-h-screen flex flex-col items-center justify-center bg-neutral-950 text-white gap-4">
-          <p className="text-red-400 font-semibold">Something went wrong</p>
-          <p className="text-neutral-500 text-sm max-w-sm text-center">{this.state.error.message}</p>
-          <button
-            onClick={() => window.location.reload()}
-            className="bg-blue-600 hover:bg-blue-500 text-white text-sm px-4 py-2 rounded"
-          >
-            Reload
-          </button>
+        <div className="min-h-screen grid place-items-center bg-ink-950 grain px-6 text-center">
+          <div className="max-w-sm">
+            <p className="font-display text-[30px] leading-tight text-fg">Something broke.</p>
+            <p className="mt-2 text-[13px] text-fg-subtle break-words">{this.state.error.message}</p>
+            <button
+              onClick={() => window.location.reload()}
+              className="mt-6 h-9 px-4 rounded-lg bg-signal text-signal-ink text-[13px] font-semibold hover:bg-signal-strong"
+            >
+              Reload
+            </button>
+          </div>
         </div>
       )
     }

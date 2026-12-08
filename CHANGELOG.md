@@ -1,0 +1,62 @@
+# Changelog
+
+## v1.0.0 — unreleased
+
+- **Redesigned UI**: chat-first layout (sessions sidebar, chat, and a
+  Preview / Code / Terminal workspace), a new dark theme with bundled fonts, a
+  home screen that starts a session from one prompt, and a sidebar drawer on
+  narrower windows.
+- **Clear chat** (keeps the session's files, sandbox and previews) and a
+  session menu with Rename, Clear chat and Delete, with confirmations.
+- You can type your next message while the agent works; the permission mode
+  picker explains each mode and updates immediately.
+- **Docker Compose**: `make up` / `docker compose up` runs the whole stack
+  (server with the built UI, Caddy, egress proxy) on one port, 3000, for the
+  app and every preview. Release images will be published to GHCR.
+- **Sandbox isolation**: sandboxes reach the internet only through an egress
+  proxy (`filtered`, `strict` allow-list, or `open`), and can't reach the host,
+  private networks, cloud metadata, the Sgent API, Caddy's admin API or other
+  sandboxes. Every sandbox's RPC agent requires a per-container token.
+- **Previews on any port** in Compose (sandboxes are reached by container
+  name).
+- **Faster, simpler sleep**: an idle session's container is removed and its
+  files stay in its volume; waking takes about a second and restarts its dev
+  servers. Sessions whose container disappeared (Docker restart, `make down`)
+  are restored the same way.
+- **Safer defaults**: refuses to start without a password when reachable from
+  other machines; the sandbox image is pulled on first start.
+- **`web_fetch` works** (the sandbox agent was missing its handler).
+- A dev stack and a Compose stack on one machine no longer remove each other's
+  sandboxes.
+- `make prune-sandboxes` lists and removes workspace volumes left by deleted
+  sessions.
+- Docs: README, self-hosting, configuration, architecture, contributing,
+  security.
+
+## v0.4 — 2026-12-01
+
+- Live previews on their own subdomain (`<session>-<port>.preview.localhost`),
+  served through Caddy, kept across backend restarts.
+- `deploy` tool: Cloudflare Pages via wrangler, with a deploy card in the UI.
+- New tools: `search_text`, `start_dev_server`, `web_fetch`, `abort_process`.
+- OpenAI-compatible and Ollama providers.
+- Context compression and circuit breakers for long sessions.
+- Dev servers survive backend restarts; containers are reconnected.
+
+## v0.3 — 2026-05-13
+
+- Web UI: chat, file tree, Monaco editor, xterm.js terminal, session
+  management.
+- HTTP + WebSocket server with password sign-in, SQLite persistence.
+- Permission system: modes, rules, interactive prompts.
+- Warm container pool and idle hibernation.
+
+## v0.2 — 2026-04-27
+
+- Real Docker sandbox with an RPC agent inside; `run_command`; `edit_file`
+  refuses stale edits.
+
+## v0.1 — 2026-04-26
+
+- Agent loop with Anthropic streaming, in-memory file tools and a terminal
+  REPL.
