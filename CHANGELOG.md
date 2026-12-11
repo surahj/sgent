@@ -25,6 +25,15 @@
   are restored the same way.
 - **Safer defaults**: refuses to start without a password when reachable from
   other machines; the sandbox image is pulled on first start.
+- **OpenRouter and DeepSeek providers** (`LLM_PROVIDER=openrouter|deepseek`,
+  each with its own key, model and URL variables, so several keys can sit in
+  `.env` together). Long chats compress at the model's real context window
+  (`SGENT_CONTEXT_WINDOW` to override); cache hits are counted for DeepSeek and
+  OpenRouter, and OpenRouter's per-request cost is recorded.
+- **Model API keys no longer enter sandboxes** (Anthropic and OpenAI keys
+  used to be passed in, readable by any code the agent ran). Existing
+  sandboxes that hold them are replaced on their next start; files are kept.
+  Apps you build that call an AI API need their own key in the project.
 - **`web_fetch` works** (the sandbox agent was missing its handler).
 - A dev stack and a Compose stack on one machine no longer remove each other's
   sandboxes.

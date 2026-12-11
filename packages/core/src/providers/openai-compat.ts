@@ -23,6 +23,14 @@ export interface OpenAICompatConfig {
   label?: string
   /** Whether to request usage stats in the final stream chunk. */
   includeUsage?: boolean
+  /** Short provider name (`openai`, `openrouter`, …). Defaults to `label`. */
+  name?: string
+  /** Extra HTTP headers sent with every request. */
+  extraHeaders?: Record<string, string>
+  /** Extra top-level fields merged into every request body. */
+  extraBody?: Record<string, unknown>
+  /** Known context windows by model id; used by `contextWindow()`. */
+  contextWindows?: Record<string, number>
 }
 
 interface OpenAIToolCallDelta {
@@ -47,7 +55,28 @@ interface OpenAIChunkChoice {
 interface OpenAIChunkUsage {
   prompt_tokens?: number
   completion_tokens?: number
-  prompt_tokens_details?: { cached_tokens?: number }
+  prompt_tokens_details?: { cached_tokens?: number } | null
+  /** DeepSeek: cache hits (same as prompt_tokens_details.cached_tokens). */
+  prompt_cache_hit_tokens?: number
+  /** OpenRouter usage accounting: cost of the request in USD. */
+  cost?: number
+}
+
+// Map an OpenAI-style usage object onto TokenUsage. OpenAI-compatible APIs
+// count cached tokens inside prompt_tokens; Anthropic's input_tokens excludes
+// them. We follow Anthropic's meaning (inputTokens = uncached input) so token
+// totals and per-token prices mean the same thing for every provider.
+export function usageFromChunk(raw: OpenAIChunkUsage): TokenUsage {
+  const prompt = raw.prompt_tokens ?? 0
+  const cachedRaw = raw.prompt_tokens_details?.cached_tokens ?? raw.prompt_cache_hit_tokens
+  const cached = typeof cachedRaw === 'number' ? Math.min(cachedRaw, prompt) : undefined
+  const u: TokenUsage = {
+    inputTokens: prompt - (cached ?? 0),
+    outputTokens: raw.completion_tokens ?? 0,
+  }
+  if (cached !== undefined) u.cacheReadInputTokens = cached
+  if (typeof raw.cost === 'number' && Number.isFinite(raw.cost)) u.costUsd = raw.cost
+  return u
 }
 
 export interface OpenAIChunk {
@@ -107,15 +136,7 @@ export async function* chunksToEvents(
     }
 
     if (chunk.usage) {
-      const u: TokenUsage = {
-        inputTokens: chunk.usage.prompt_tokens ?? 0,
-        outputTokens: chunk.usage.completion_tokens ?? 0,
-      }
-      const cached = chunk.usage.prompt_tokens_details?.cached_tokens
-      if (typeof cached === 'number') {
-        u.cacheReadInputTokens = cached
-      }
-      usage = u
+      usage = usageFromChunk(chunk.usage)
     }
   }
 
@@ -189,22 +210,31 @@ export class OpenAICompatProvider implements LLMProvider {
   protected client: OpenAI
   protected label: string
   protected includeUsage: boolean
+  protected extraBody: Record<string, unknown>
+  protected contextWindows: Record<string, number>
   readonly defaultModel: string
+  readonly name: string
 
   constructor(cfg: OpenAICompatConfig) {
     const clientOpts: ConstructorParameters<typeof OpenAI>[0] = { apiKey: cfg.apiKey }
     if (cfg.baseURL) clientOpts.baseURL = cfg.baseURL
+    if (cfg.extraHeaders) clientOpts.defaultHeaders = cfg.extraHeaders
     this.client = new OpenAI(clientOpts)
     this.label = cfg.label ?? 'openai-compat'
+    this.name = cfg.name ?? this.label
     this.defaultModel = cfg.defaultModel
     this.includeUsage = cfg.includeUsage ?? true
+    this.extraBody = cfg.extraBody ?? {}
+    this.contextWindows = cfg.contextWindows ?? {}
   }
 
-  async *stream(options: CallModelOptions): AsyncIterable<ModelEvent> {
-    const { messages, systemPrompt, tools, signal, model } = options
+  async contextWindow(model: string): Promise<number | undefined> {
+    return this.contextWindows[model]
+  }
 
-    const oaiMessages = convertMessagesToOpenAI(messages, systemPrompt)
-
+  /** The request body sent to /chat/completions; exposed for tests. */
+  buildRequest(options: Omit<CallModelOptions, 'signal'>): Record<string, unknown> {
+    const { messages, systemPrompt, tools, model } = options
     const oaiTools = tools.map((t) => ({
       type: 'function' as const,
       function: {
@@ -213,18 +243,20 @@ export class OpenAICompatProvider implements LLMProvider {
         parameters: zodToJsonSchema(t.inputSchema) as Record<string, unknown>,
       },
     }))
-
-    const requestParams: Record<string, unknown> = {
+    const body: Record<string, unknown> = {
+      ...this.extraBody,
       model,
-      messages: oaiMessages,
+      messages: convertMessagesToOpenAI(messages, systemPrompt),
       stream: true,
     }
-    if (this.includeUsage) {
-      requestParams['stream_options'] = { include_usage: true }
-    }
-    if (oaiTools.length > 0) {
-      requestParams['tools'] = oaiTools
-    }
+    if (this.includeUsage) body['stream_options'] = { include_usage: true }
+    if (oaiTools.length > 0) body['tools'] = oaiTools
+    return body
+  }
+
+  async *stream(options: CallModelOptions): AsyncIterable<ModelEvent> {
+    const { signal } = options
+    const requestParams = this.buildRequest(options)
 
     // The SDK's typed overload is strict about params, but every OpenAI-compat
     // endpoint we target accepts the same payload. Cast through unknown to

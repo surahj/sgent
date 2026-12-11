@@ -23,6 +23,8 @@ export interface TokenUsage {
   outputTokens: number
   cacheReadInputTokens?: number
   cacheCreationInputTokens?: number
+  /** Cost in USD as reported by the provider (OpenRouter), when it reports one. */
+  costUsd?: number
 }
 
 export type ModelEvent =
@@ -203,4 +205,11 @@ export interface LLMProvider {
   stream(options: CallModelOptions): AsyncIterable<ModelEvent>
   /** Provider-suggested default model; used when the caller does not specify one. */
   readonly defaultModel: string
+  /** Short provider name (`anthropic`, `openrouter`, …) for logs and errors. */
+  readonly name?: string
+  /**
+   * Context window in tokens for `model`, when the provider knows it. Unknown
+   * → undefined; the caller picks a fallback (see `resolveContextWindow`).
+   */
+  contextWindow?(model: string): Promise<number | undefined>
 }

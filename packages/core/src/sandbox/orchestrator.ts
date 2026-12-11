@@ -14,15 +14,24 @@ const RPC_PORT = 7700
 const READY_POLL_INTERVAL_MS = 250
 const READY_MAX_ATTEMPTS = 40 // 10s total
 
-// Env vars forwarded from the host into every sandbox container. This lets
-// the deploy tool (wrangler) authenticate without baking credentials into the
-// image, and lets any agent-spawned process reach external APIs.
-const ENV_PASSTHROUGH = [
-  'CLOUDFLARE_API_TOKEN',
-  'CLOUDFLARE_ACCOUNT_ID',
+// Env vars forwarded from the host into every sandbox container: only what the
+// deploy tool (wrangler, run inside the sandbox) needs. Everything in here is
+// readable by any code the agent runs — installed packages included.
+const ENV_PASSTHROUGH = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'] as const
+
+// Model-provider keys stay on the server, which is the only place that calls
+// the model. A container that still carries one (made before v1.0) is
+// replaced on its next start; its workspace volume is kept.
+export const PROVIDER_KEY_VARS = [
   'ANTHROPIC_API_KEY',
   'OPENAI_API_KEY',
+  'OPENROUTER_API_KEY',
+  'DEEPSEEK_API_KEY',
 ] as const
+
+export function hasProviderKey(env: string[] | undefined): boolean {
+  return (env ?? []).some((e) => PROVIDER_KEY_VARS.some((k) => e.startsWith(`${k}=`)))
+}
 
 export interface OrchestratorOptions {
   image?: string
@@ -182,6 +191,7 @@ export class SandboxOrchestrator {
   private staleReason(info: Docker.ContainerInspectInfo): string | null {
     if (!rpcTokenOf(info.Config?.Env)) return 'no RPC token'
     if ((info.Config?.Labels?.['sgent.egress'] ?? 'host') !== this.egressLabel) return 'other egress setup'
+    if (hasProviderKey(info.Config?.Env)) return 'model API keys in its environment'
     return null
   }
 

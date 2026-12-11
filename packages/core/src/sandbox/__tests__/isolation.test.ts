@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { bearerMatches, startServer, Workspace } from '@sgent/sandbox-rpc'
 import { blockedReason, isPrivateAddress, makeWebFetchHandler } from '../../../../sandbox-rpc/src/handlers/web-fetch.js'
-import { SandboxOrchestrator, rpcTokenOf } from '../orchestrator.js'
+import { SandboxOrchestrator, hasProviderKey, rpcTokenOf } from '../orchestrator.js'
 import { SandboxRpcClientImpl } from '../rpc-client.js'
 
 // v1.0 phase 30: per-sandbox RPC tokens, egress settings per mode, and the
@@ -118,6 +118,26 @@ describe('sandbox env per egress mode', () => {
 
   const proxyVars = (env: string[]) => env.filter((e) => /^(HTTPS?_PROXY|https?_proxy|NO_PROXY|no_proxy|NODE_USE_ENV_PROXY|NODE_OPTIONS)=/.test(e))
 
+  it('model API keys never reach the sandbox; the Cloudflare deploy vars do', async () => {
+    process.env['ANTHROPIC_API_KEY'] = 'sk-ant-secret'
+    process.env['OPENAI_API_KEY'] = 'sk-secret'
+    process.env['OPENROUTER_API_KEY'] = 'sk-or-secret'
+    process.env['DEEPSEEK_API_KEY'] = 'sk-ds-secret'
+    process.env['CLOUDFLARE_API_TOKEN'] = 'cf-token'
+    process.env['CLOUDFLARE_ACCOUNT_ID'] = 'cf-acct'
+    const { env } = await envOf()
+    expect(env.filter((e) => e.includes('secret'))).toEqual([])
+    expect(hasProviderKey(env)).toBe(false)
+    expect(env).toContain('CLOUDFLARE_API_TOKEN=cf-token')
+    expect(env).toContain('CLOUDFLARE_ACCOUNT_ID=cf-acct')
+  })
+
+  it('hasProviderKey matches the variable names only', () => {
+    expect(hasProviderKey(['DEEPSEEK_API_KEY=x'])).toBe(true)
+    expect(hasProviderKey(['MY_ANTHROPIC_API_KEY=x', 'NOTE=ANTHROPIC_API_KEY=x', 'ANTHROPIC_MODEL=x'])).toBe(false)
+    expect(hasProviderKey(undefined)).toBe(false)
+  })
+
   it('every container gets its own random token', async () => {
     const a = await envOf()
     const b = await envOf()
@@ -210,8 +230,13 @@ describe('reusing containers across a restart', () => {
     expect(r.dials).toEqual(['abc'])
   })
 
-  it('replaces a container made before tokens, or for another egress setup (volume kept)', async () => {
-    for (const info of [existing([], 'filtered:http://egress:3128'), existing(['SGENT_RPC_TOKEN=abc'], 'open:sgent_egress')]) {
+  it('replaces a container made before tokens, for another egress setup, or holding model keys (volume kept)', async () => {
+    for (const info of [
+      existing([], 'filtered:http://egress:3128'),
+      existing(['SGENT_RPC_TOKEN=abc'], 'open:sgent_egress'),
+      existing(['SGENT_RPC_TOKEN=abc', 'ANTHROPIC_API_KEY=sk-ant-x'], 'filtered:http://egress:3128'),
+      existing(['SGENT_RPC_TOKEN=abc', 'OPENAI_API_KEY=sk-x'], 'filtered:http://egress:3128'),
+    ]) {
       const r = await reconnect(info)
       expect(r.ctx).toBeNull()
       expect(r.dials).toEqual([])

@@ -5,7 +5,7 @@ plain words; Sgent writes it inside an isolated Docker container, runs it, and
 shows you a live preview — then deploys it if you ask.
 
 It runs any language the container can (not only Node in the browser), works
-with Anthropic, OpenAI-compatible and Ollama models, and starts with one
+with Anthropic, OpenAI, OpenRouter, DeepSeek and Ollama models, and starts with one
 `docker compose up`.
 
 ![Sgent: sessions on the left, the chat with the agent's tool calls in the middle, the live preview on the right](docs/images/sgent-ui.png)
@@ -52,8 +52,8 @@ Stop it with `make down` (sessions and files are kept).
 - **Deploy** — static sites to Cloudflare Pages with the `deploy` tool.
 - **Isolated by default** — sandboxes reach the internet only through a
   filtering proxy and can't reach your machine, your network or Sgent itself.
-- **Your choice of model** — Anthropic (default, with prompt caching), any
-  OpenAI-compatible API, or a local Ollama.
+- **Your choice of model** — Anthropic (default, with prompt caching),
+  OpenAI or any OpenAI-compatible API, OpenRouter, DeepSeek, or a local Ollama.
 
 ## Documentation
 

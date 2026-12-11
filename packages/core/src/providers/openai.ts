@@ -21,6 +21,17 @@ export class OpenAIProvider extends OpenAICompatProvider {
       apiKey,
       defaultModel: opts.defaultModel ?? process.env['OPENAI_MODEL'] ?? 'gpt-4o',
       label: 'openai',
+      // Only meaningful for api.openai.com; with a custom OPENAI_BASE_URL the
+      // model ids are someone else's and fall through to the default window.
+      contextWindows: baseURL
+        ? {}
+        : {
+            'gpt-4o': 128_000,
+            'gpt-4o-mini': 128_000,
+            'gpt-4.1': 1_047_576,
+            'gpt-4.1-mini': 1_047_576,
+            'gpt-4.1-nano': 1_047_576,
+          },
     }
     if (baseURL) cfg.baseURL = baseURL
     super(cfg)

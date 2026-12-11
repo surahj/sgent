@@ -107,8 +107,9 @@ describe('chunksToEvents — text streaming', () => {
       ),
     )
     const stop = events[events.length - 1] as Extract<ModelEvent, { type: 'message_stop' }>
+    // inputTokens is the uncached part, as with Anthropic's input_tokens.
     expect(stop.usage).toEqual({
-      inputTokens: 100,
+      inputTokens: 20,
       outputTokens: 1,
       cacheReadInputTokens: 80,
     })

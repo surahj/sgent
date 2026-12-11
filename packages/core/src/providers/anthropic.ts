@@ -12,11 +12,17 @@ import type {
 export class AnthropicProvider implements LLMProvider {
   private client: Anthropic
   readonly defaultModel: string
+  readonly name = 'anthropic'
 
   constructor(apiKey: string, opts: { defaultModel?: string } = {}) {
     this.client = new Anthropic({ apiKey })
     this.defaultModel =
       opts.defaultModel ?? process.env['ANTHROPIC_MODEL'] ?? 'claude-sonnet-4-6'
+  }
+
+  /** 200k is the standard window for current Claude models (1M is opt-in). */
+  async contextWindow(model: string): Promise<number | undefined> {
+    return model.startsWith('claude-') ? 200_000 : undefined
   }
 
   async *stream(options: CallModelOptions): AsyncIterable<ModelEvent> {

@@ -3,14 +3,23 @@ import type { Db } from './driver.js'
 export const DEFAULT_PROJECT_ID = 'default'
 
 /**
- * Per-1M-token prices (USD) for cost-line computation in the UI.
- * Sourced from Anthropic published rates as of Apr 2026; may drift — users
- * can edit via PUT /api/settings/pricing.
+ * Per-1M-token prices (USD) by model id. `input` is uncached input (providers
+ * report cached tokens separately as cacheRead). Prices drift — users can edit
+ * them via PUT /api/settings/pricing. Seeded once; existing installs keep
+ * their table. A model missing here has no known price (cost unknown, not $0).
+ * OpenRouter reports each request's real cost, so its models need no entry.
  */
 export const DEFAULT_PRICING = {
+  // Anthropic published rates, Apr 2026.
   'claude-sonnet-4-6': { input: 3.0, output: 15.0, cacheWrite: 3.75, cacheRead: 0.3 },
   'claude-opus-4-7': { input: 15.0, output: 75.0, cacheWrite: 18.75, cacheRead: 1.5 },
   'claude-haiku-4-5': { input: 0.8, output: 4.0, cacheWrite: 1.0, cacheRead: 0.08 },
+  // OpenAI published rates (no cache-write premium).
+  'gpt-4o': { input: 2.5, output: 10.0, cacheWrite: 2.5, cacheRead: 1.25 },
+  'gpt-4o-mini': { input: 0.15, output: 0.6, cacheWrite: 0.15, cacheRead: 0.075 },
+  // DeepSeek peak-hour rates, api-docs.deepseek.com 2026-12-08 (off-peak is half).
+  'deepseek-flash': { input: 0.3, output: 1.2, cacheWrite: 0.3, cacheRead: 0.006 },
+  'deepseek-v4-pro': { input: 1.32, output: 3.96, cacheWrite: 1.32, cacheRead: 0.044 },
 }
 
 /**

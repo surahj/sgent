@@ -80,7 +80,7 @@ describe('createProvider', () => {
 
   it('throws a descriptive error for an unknown provider', () => {
     process.env['LLM_PROVIDER'] = 'cohere'
-    expect(() => createProvider()).toThrow(/anthropic\|openai\|ollama/)
+    expect(() => createProvider()).toThrow(/anthropic\|openai\|openrouter\|deepseek\|ollama/)
   })
 })
 

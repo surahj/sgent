@@ -114,9 +114,12 @@ Sgent is single-user. On a server reachable by others:
   Check the isolation of a running stack with
   `sh docker/egress/check.sh [mode]`.
 - **`make dev` is not isolated**: its sandboxes use Docker's default network.
-- **Secrets in sandboxes**: the provider API keys and Cloudflare credentials
-  are passed into every sandbox, so code the agent runs can read them. Use
-  keys you can revoke, with spending limits.
+- **Secrets in sandboxes**: model API keys stay on the server and never reach
+  a sandbox. The Cloudflare credentials are passed in (the `deploy` tool runs
+  there), so code the agent runs can read them: use an API token limited to
+  Cloudflare Pages that you can revoke. An app the agent builds that calls an
+  AI API needs its own key in the project's `.env` — give it a separate key
+  with a spending limit.
 
 See [SECURITY.md](../SECURITY.md) for the threat model.
 

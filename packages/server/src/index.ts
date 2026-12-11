@@ -5,6 +5,7 @@ import { getRequestListener } from '@hono/node-server'
 import {
   createProvider,
   createSandboxRegistry,
+  resolveContextWindow,
   openSgentDb,
   publicUrlFromEnv,
   SandboxImageError,
@@ -46,6 +47,12 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   }
 
   const provider = createProvider()
+  const contextWindow = await resolveContextWindow(provider, provider.defaultModel)
+  if (contextWindow.warning) console.warn(`[startup] ${contextWindow.warning}`)
+  console.log(
+    `[startup] model ${provider.name ?? 'llm'}/${provider.defaultModel}, ` +
+      `context window ${contextWindow.tokens} (${contextWindow.source})`,
+  )
   const registry = createSandboxRegistry()
 
   const dbPath = process.env['SGENT_DB'] ?? `${dataDir}/sgent.db`
@@ -70,6 +77,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
     fanout,
     orchestrator,
     provider,
+    contextWindow: contextWindow.tokens,
     registry,
     persistence: {
       db: opened.db,

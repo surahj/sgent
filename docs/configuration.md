@@ -13,16 +13,29 @@ and ignored in `.env`.
 
 | Variable | Default | Mode | Description |
 |---|---|---|---|
-| `LLM_PROVIDER` | `anthropic` | both | `anthropic`, `openai` or `ollama`. |
+| `LLM_PROVIDER` | `anthropic` | both | `anthropic`, `openai`, `openrouter`, `deepseek` or `ollama`. Keys for several providers can be set at once; change this and restart to switch. |
 | `ANTHROPIC_API_KEY` | — | both | Required for `anthropic`. |
 | `ANTHROPIC_MODEL` | `claude-sonnet-4-6` | both | Model for `anthropic`. |
 | `OPENAI_API_KEY` | — | both | Required for `openai`. |
 | `OPENAI_MODEL` | `gpt-4o` | both | Model for `openai`. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | both | Any OpenAI-compatible API (Groq, OpenRouter, vLLM, …). |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | both | Any OpenAI-compatible API (Groq, vLLM, …). |
+| `OPENROUTER_API_KEY` | — | both | Required for `openrouter`. A regular API key; management keys can't call models. |
+| `OPENROUTER_MODEL` | `anthropic/claude-sonnet-4.6` | both | Any OpenRouter model id that supports tool calls. Free models end in `:free` and have small daily limits. |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | both | OpenRouter endpoint. |
+| `DEEPSEEK_API_KEY` | — | both | Required for `deepseek`. |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | both | `deepseek-flash` or `deepseek-v4-pro`. Sgent turns DeepSeek's thinking mode off; `deepseek-reasoner` is refused at startup. |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | both | DeepSeek endpoint. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | both | Ollama endpoint. In Compose, `localhost` is the server's own container: use `http://host.docker.internal:11434/v1` for an Ollama on your machine. |
 | `OLLAMA_MODEL` | `llama3.1` | both | Needs a tool-capable model (llama3.1, qwen2.5, mistral, …). |
+| `SGENT_CONTEXT_WINDOW` | per model | both | Context window in tokens (at least 32000); long chats are summarised as they near it. Default: Claude 200k, gpt-4o 128k, DeepSeek 1M, OpenRouter models from OpenRouter's model list, otherwise 128k with a startup warning (set this for Ollama models). |
 
 API keys are read from the environment only; there is no UI to enter them.
+
+Prompt caching (cheaper, faster repeat turns) is set up for Anthropic's own
+API. OpenAI and DeepSeek cache automatically and Sgent counts their cache hits;
+Claude models through OpenRouter don't get Sgent's caching, so for Claude use
+`LLM_PROVIDER=anthropic`. OpenRouter reports each request's cost, which Sgent
+records with the turn's usage.
 
 ## Access and authentication
 
@@ -104,8 +117,9 @@ Each session's files live in a Docker volume named `sgent-ws-<session id>`.
 | `CLOUDFLARE_API_TOKEN` | — | both | For the `deploy` tool (Cloudflare Pages). |
 | `CLOUDFLARE_ACCOUNT_ID` | — | both | For the `deploy` tool. |
 
-These, and the provider API keys, are passed into sandboxes, so code the agent
-runs there can read them.
+These two are passed into sandboxes (the `deploy` tool runs there), so code
+the agent runs can read them: use a token limited to Cloudflare Pages. Model
+API keys are never passed into sandboxes.
 
 ## Set by Sgent (don't set these)
 

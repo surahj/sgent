@@ -42,9 +42,12 @@ Known limits:
 - **The server holds the Docker socket**, which is equivalent to root on the
   host. Whoever can sign in to Sgent can run arbitrary code in sandboxes;
   whoever compromises the server process controls the host.
-- **Secrets are visible in sandboxes**: the model API keys and Cloudflare
-  credentials are passed into every sandbox so generated apps and the
-  `deploy` tool can use them. Use keys you can revoke, with spending limits.
+- **Cloudflare credentials are visible in sandboxes**: the `deploy` tool runs
+  in the sandbox, so `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are
+  passed in and any code the agent runs can read them. Use a token limited to
+  Cloudflare Pages that you can revoke. Model API keys are never passed in;
+  sandboxes created by earlier versions with keys in them are replaced on
+  their next start (files kept).
 - **`SGENT_EGRESS_MODE=open`** gives sandboxes direct, unfiltered network
   access, including to your local network.
 - **`make dev` is not isolated**: its sandboxes are on Docker's default

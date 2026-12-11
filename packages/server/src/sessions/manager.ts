@@ -104,6 +104,8 @@ export interface SessionManagerOptions {
   fanout: SessionFanout
   orchestrator: SandboxOrchestrator
   provider: LLMProvider
+  /** Tokens; compression starts near it. Defaults to the agent loop's own. */
+  contextWindow?: number
   registry: ToolRegistry
   persistence?: PersistenceDeps
   ctxFactory?: (sessionId: string) => Promise<SandboxContext>
@@ -834,6 +836,7 @@ export class SessionManager {
         registry: this.opts.registry,
         ctx: ms.ctx,
         resolverCtx,
+        ...(this.opts.contextWindow ? { contextWindow: this.opts.contextWindow } : {}),
       })
       let result: IteratorResult<AgentEvent, unknown>
       while (!(result = await gen.next()).done) {
