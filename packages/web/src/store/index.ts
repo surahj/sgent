@@ -276,7 +276,9 @@ export const useStore = create<Store>((set, get) => ({
       }
       set((st) => ({ events: [...st.events, event] }))
       if (event.type === 'terminal') {
-        set({ status: 'idle' })
+        // A prompt can't outlive its turn: one that expired (no answer in
+        // 5 min) or was cut short by Stop stayed on screen, answering nothing.
+        set({ status: 'idle', pendingPrompt: null })
         void get().refreshList() // status and order in the sidebar
         const reason = event.reason as { type?: string } | undefined
         if (reason?.type === 'compression_circuit_open') {

@@ -115,22 +115,40 @@ export function createWsClient(opts: { url: string }): WsClient {
     }, delay)
   }
 
+  /** Forget the current socket (its late events are ignored) and any pending reconnect. */
+  function dropSocket() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+    reconnecting = false
+    stopHeartbeat()
+    const old = ws
+    ws = null
+    old?.close()
+  }
+
   function doConnect() {
     if (stopped || !sessionId) return
     const url = `${opts.url}?session=${encodeURIComponent(sessionId)}&since=${lastEventId}`
-    ws = new WebSocket(url)
+    // Every handler checks it still belongs to the current socket. A socket
+    // closed by disconnect() reports its close later, after connect() has
+    // opened the next one: acting on it opened a second socket, and with two
+    // open every event arrived twice (doubled text and tool cards after a
+    // backend restart; v1.0 acceptance).
+    const sock = new WebSocket(url)
+    ws = sock
 
-    ws.onopen = () => {
+    sock.onopen = () => {
+      if (ws !== sock) return
       attempt = 0
       startHeartbeat()
       // flush queued commands
       while (queue.length > 0) {
         const cmd = queue.shift()!
-        ws!.send(JSON.stringify(cmd))
+        sock.send(JSON.stringify(cmd))
       }
     }
 
-    ws.onmessage = (e) => {
+    sock.onmessage = (e) => {
+      if (ws !== sock) return
       let raw: unknown
       try { raw = JSON.parse(e.data as string) } catch {
         console.error('[ws] malformed JSON'); return
@@ -147,18 +165,20 @@ export function createWsClient(opts: { url: string }): WsClient {
       emit(ev)
     }
 
-    ws.onclose = () => {
+    sock.onclose = () => {
+      if (ws !== sock) return
       stopHeartbeat()
       if (!stopped) scheduleReconnect()
     }
 
-    ws.onerror = () => {
+    sock.onerror = () => {
       // onclose fires next; nothing extra needed
     }
   }
 
   return {
     connect(sid: string, since = 0) {
+      dropSocket()
       sessionId = sid
       lastEventId = since
       stopped = false
@@ -169,10 +189,7 @@ export function createWsClient(opts: { url: string }): WsClient {
     disconnect() {
       stopped = true
       queue.length = 0
-      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-      stopHeartbeat()
-      ws?.close()
-      ws = null
+      dropSocket()
     },
 
     send(cmd: ClientCommand) {

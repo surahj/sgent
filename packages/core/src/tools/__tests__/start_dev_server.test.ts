@@ -51,6 +51,11 @@ describe('detectPortFromLine', () => {
     ['port 80', undefined],         // 80 < 1024 → blocked
     [':443', undefined],            // 443 < 1024 → blocked
     ['http://example.com:3000', 3000],
+    // Colored, as dev servers print in a PTY (v1.0 acceptance, bug F).
+    ['  http://127.0.0.1:\x1b[32m8081\x1b[39m', 8081],
+    ['\x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m', 5173],
+    ['\x1b]8;;http://localhost:4000\x07http://localhost:4000\x1b]8;;\x07', 4000], // hyperlink
+    ['\x1b]8;;http://localhost:4000\x07docs\x1b]8;;\x07', undefined], // hidden URL isn't output
   ]
   for (const [line, expected] of cases) {
     it(`"${line}" → ${expected ?? 'undefined'}`, () => {

@@ -29,7 +29,7 @@
   each with its own key, model and URL variables, so several keys can sit in
   `.env` together). Long chats compress at the model's real context window
   (`SGENT_CONTEXT_WINDOW` to override); cache hits are counted for DeepSeek and
-  OpenRouter, and OpenRouter's per-request cost is recorded.
+  OpenRouter.
 - **Model API keys no longer enter sandboxes** (Anthropic and OpenAI keys
   used to be passed in, readable by any code the agent ran). Existing
   sandboxes that hold them are replaced on their next start; files are kept.
@@ -61,6 +61,13 @@
 - **The preview pane no longer gets stuck** on "No preview is running here":
   the browser hears about a preview only once its route exists, and the
   waiting pages reload themselves once the app answers.
+- **Dev servers that color their output are recognised**: the port printed by
+  `http-server`, Vite and others is colored in the terminal, so it wasn't
+  found and starting them timed out.
+- **Chat no longer shows doubled text and tool cards** after the server
+  restarts: the page opened a second connection and got every event twice.
+- A permission prompt that expired, or was cut short by Stop, no longer stays
+  on screen.
 
 ## v0.4 — 2026-12-01
 

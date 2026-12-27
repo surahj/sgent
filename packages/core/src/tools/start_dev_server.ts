@@ -161,9 +161,24 @@ function buildPreviewUrl(sessionId: string | undefined, port: number): string {
   return sessionId ? previewUrl(sessionId, port) : `http://localhost:${port}/`
 }
 
+// CSI (colors, cursor moves) and OSC (titles, links) escape sequences.
+// eslint-disable-next-line no-control-regex
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]/g
+
+/** Text as a terminal shows it: without escape sequences. */
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI, '')
+}
+
+/**
+ * Port from one line of output. Dev servers run in a PTY, so most color it:
+ * http-server prints `http://127.0.0.1:` ESC[32m `3000`, Vite bolds the port;
+ * matching the raw text missed both (v1.0 acceptance).
+ */
 export function detectPortFromLine(line: string): number | undefined {
+  const plain = stripAnsi(line)
   for (const pattern of PORT_PATTERNS) {
-    const m = pattern.exec(line)
+    const m = pattern.exec(plain)
     if (m?.[1] !== undefined) {
       const port = parseInt(m[1], 10)
       if (port >= 1024 && port <= 65535) return port
@@ -187,6 +202,7 @@ function waitForPort(
     // Failures used to report only the exit code, so the agent couldn't see
     // why (missing dependency, syntax error, port in use).
     let output = ''
+    let partial = '' // output after the last line break
     const startedAt = Date.now()
 
     const finish = (result: PortResult) => {
@@ -238,8 +254,15 @@ function waitForPort(
         output = (output + ev.data).slice(-OUTPUT_TAIL_CHARS * 4)
         armIdle()
         if (hintPort !== undefined) return // the probe decides
-        const port = detectPortFromLine(ev.data)
-        if (port !== undefined) finish({ ok: true, port })
+        // A chunk can end mid-number ("…:300" + "0"): read whole lines, and
+        // the unfinished one only once it doesn't end in a digit.
+        const lines = (partial + ev.data).split(/\r\n|\n|\r/)
+        partial = (lines.pop() ?? '').slice(-OUTPUT_TAIL_CHARS)
+        if (!/\d$/.test(stripAnsi(partial))) lines.push(partial)
+        for (const line of lines) {
+          const port = detectPortFromLine(line)
+          if (port !== undefined) { finish({ ok: true, port }); return }
+        }
       }
     })
     // An event delivered synchronously during subscribe finished us before
