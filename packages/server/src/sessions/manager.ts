@@ -115,6 +115,19 @@ export interface SessionManagerOptions {
   caddy?: CaddyManager
 }
 
+/** Longest a preview announcement waits for its Caddy route (Caddy down or slow). */
+const PREVIEW_ROUTE_WAIT_MS = 5_000
+
+/** Wait for `p`, but no longer than `ms`; its failure is logged, not thrown. */
+async function withTimeout(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    p.catch((err: unknown) => console.warn(`[preview] route: ${err instanceof Error ? err.message : String(err)}`)),
+    new Promise<void>((r) => { timer = setTimeout(r, ms) }),
+  ])
+  clearTimeout(timer)
+}
+
 function ruleRowToRule(row: RuleRow): Rule {
   return {
     id: row.id,
@@ -132,6 +145,8 @@ export class SessionManager {
   private hydrated = new Set<string>()
   /** promptId → resolve callback */
   private pendingPrompts = new Map<string, (r: PromptResponse) => void>()
+  /** Per-session queue of preview events waiting for their Caddy route. */
+  private previewChains = new Map<string, Promise<void>>()
   private readonly serverStartedAt: number
 
   constructor(private readonly opts: SessionManagerOptions) {
@@ -174,13 +189,17 @@ export class SessionManager {
         p!.sessions.updateState(id, { ...row.state, previewPorts: [] }, row.updatedAt)
       }
     }
-    for (const port of ports) {
-      this.opts.fanout.publish(id, {
-        type: 'agent',
-        event: { type: 'preview:unavailable', sessionId: id, port, reason: 'hibernated' },
-      })
-    }
-    void this.opts.caddy?.removeSession(id)
+    // Through the preview queue: an `available` still waiting for its route
+    // must not land after this and resurrect a dead preview.
+    this.previewQueue(id, async () => {
+      for (const port of ports) {
+        this.opts.fanout.publish(id, {
+          type: 'agent',
+          event: { type: 'preview:unavailable', sessionId: id, port, reason: 'hibernated' },
+        })
+      }
+      await this.opts.caddy?.removeSession(id)
+    })
   }
 
   boot(): { resetCount: number } {
@@ -662,15 +681,38 @@ export class SessionManager {
     // event stream — tools emit them directly, also between turns when a
     // crashed dev server is restarted.
     ctx.emitEvent = (event) => {
-      this.opts.fanout.publish(id, { type: 'agent', event })
       if (event.type === 'preview:available') {
-        void this.registerPreviewRoute(id, event.port)
         this.setPreviewPort(id, ms, event.port, true)
+        // Route first, then tell the browser: a pane that loaded the URL
+        // before Caddy had the route got the "No preview is running here"
+        // page and stayed on it (v1.0 acceptance).
+        this.previewQueue(id, async () => {
+          await withTimeout(this.registerPreviewRoute(id, event.port), PREVIEW_ROUTE_WAIT_MS)
+          this.opts.fanout.publish(id, { type: 'agent', event })
+        })
       } else if (event.type === 'preview:unavailable') {
-        void this.opts.caddy?.removeRoute(id, event.port)
         this.setPreviewPort(id, ms, event.port, false)
+        this.previewQueue(id, async () => {
+          this.opts.fanout.publish(id, { type: 'agent', event })
+          await this.opts.caddy?.removeRoute(id, event.port)
+        })
+      } else {
+        this.opts.fanout.publish(id, { type: 'agent', event })
       }
     }
+  }
+
+  /**
+   * Preview events of one session, in order: an `unavailable` must not
+   * overtake the `available` before it while that waits for its route.
+   */
+  private previewQueue(id: string, step: () => Promise<void>): void {
+    const prev = this.previewChains.get(id) ?? Promise.resolve()
+    const next = prev.then(step).catch((err: unknown) => {
+      console.warn(`[preview] ${id}: ${err instanceof Error ? err.message : String(err)}`)
+    })
+    this.previewChains.set(id, next)
+    void next.then(() => { if (this.previewChains.get(id) === next) this.previewChains.delete(id) })
   }
 
   private newProcessManager(id: string): ProcessManager {
@@ -777,6 +819,16 @@ export class SessionManager {
       } catch (err) {
         console.warn(`[previews] restore failed for ${row.id}:`, err instanceof Error ? err.message : err)
       }
+    }
+    await this.previewsSettled()
+  }
+
+  /** Resolves once queued preview events (all sessions, or one) are routed and published. */
+  async previewsSettled(id?: string): Promise<void> {
+    for (;;) {
+      const pending = id === undefined ? [...this.previewChains.values()] : [this.previewChains.get(id)].filter((p) => p !== undefined)
+      if (pending.length === 0) return
+      await Promise.all(pending)
     }
   }
 

@@ -65,7 +65,7 @@ export const sandboxWriteFileTool: Tool<
   },
   isConcurrencySafe: () => false,
   isReadOnly: () => false,
-  checkPermissions: () => 'allow',
+  checkPermissions: () => 'passthrough', // the permission mode decides
 }
 
 const listSchema = z.object({

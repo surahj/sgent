@@ -191,6 +191,57 @@ export function readCookieToken(cookieHeader: string | undefined): string | unde
 export interface AuthDeps {
   mode: AuthMode
   isSecure: boolean
+  /** Origin of SGENT_PUBLIC_URL (e.g. `https://sgent.example.com`), if set. */
+  publicOrigin?: string | undefined
+}
+
+// ── Origin check ──────────────────────────────────────────────────────────────
+// Browsers attach cookies (SameSite=Lax) to requests from any page on the same
+// site, and with no password there is no cookie at all. Without this check a
+// preview (code the agent wrote, served from <id>-<port>.preview.<host>) or any
+// other website could open /ws or call the API and drive the agent. Browsers
+// always send Origin on WebSocket handshakes and cross-origin requests and
+// pages can't forge it, so only Sgent's own pages are let through.
+
+const isLocalHostname = (h: string): boolean => {
+  const host = h.replace(/^\[|\]$/g, '').toLowerCase()
+  // Exact names only: *.localhost are preview hosts.
+  return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host)
+}
+
+/**
+ * May a request carrying this Origin use the API or the WebSocket?
+ * - No Origin: not sent by a browser page (curl, scripts) → allowed.
+ * - The public URL's origin → allowed (also covers proxies that rewrite Host).
+ * - Same host as the request (the page was served by this server) → allowed,
+ *   but without a password only for local or public host names, so a
+ *   DNS-rebinding page (evil.example resolving to 127.0.0.1) is refused.
+ * - Anything else (previews, other sites, `null`) → refused.
+ */
+export function isAllowedOrigin(deps: AuthDeps, origin: string | undefined, host: string | undefined): boolean {
+  if (origin === undefined) return true
+  let o: URL
+  try {
+    o = new URL(origin)
+  } catch {
+    return false
+  }
+  if (o.protocol !== 'http:' && o.protocol !== 'https:') return false
+  if (deps.publicOrigin && o.origin === deps.publicOrigin) return true
+  if (!host || o.host.toLowerCase() !== host.trim().toLowerCase()) return false
+  if (deps.mode.kind === 'password') return true
+  const publicHost = deps.publicOrigin ? new URL(deps.publicOrigin).hostname : undefined
+  return isLocalHostname(o.hostname) || o.hostname === publicHost
+}
+
+/** Middleware: refuse /api/* requests from pages that aren't Sgent's own. */
+export function originMiddleware(deps: AuthDeps): MiddlewareHandler {
+  return async (c, next) => {
+    if (!isAllowedOrigin(deps, c.req.header('Origin'), c.req.header('Host'))) {
+      return c.json({ error: 'forbidden origin' }, 403)
+    }
+    return next()
+  }
 }
 
 /** Middleware: reject /api/* without a valid cookie when in password mode.

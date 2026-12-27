@@ -4,7 +4,7 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono, type MiddlewareHandler } from 'hono'
 import type { SandboxOrchestrator } from '@sgent/core'
 import type { AuthDeps } from './auth.js'
-import { authMiddleware, loginHandler, logoutHandler, meHandler } from './auth.js'
+import { authMiddleware, loginHandler, logoutHandler, meHandler, originMiddleware } from './auth.js'
 import { sessionsRoutes } from './routes/sessions.js'
 import type { SessionManager } from './sessions/manager.js'
 import type { SessionFanout } from './ws/fanout.js'
@@ -34,6 +34,8 @@ export function createApp(deps: AppDeps): Hono {
     }),
   )
 
+  // Only Sgent's own pages may call the API (not previews or other sites).
+  app.use('/api/*', originMiddleware(deps.auth))
   // Auth endpoints (open paths handled by middleware allow-list).
   app.use('/api/*', authMiddleware(deps.auth))
   app.post('/api/login', loginHandler(deps.auth))

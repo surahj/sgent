@@ -95,6 +95,8 @@ describe('hibernation propagates to SessionManager', () => {
 
     b.orchestrator.notifyHibernated(id)
 
+    await b.mgr.previewsSettled(id)
+
     assert.deepEqual(b.unavailable(), [[3000, 'hibernated']])
     assert.deepEqual(b.removedSessions, [id])
     assert.deepEqual(b.sessions.get(id)?.state.previewPorts, [])
@@ -119,6 +121,7 @@ describe('hibernation propagates to SessionManager', () => {
     // Backend restart; only the file tree touched the container (no hydrate).
     const b2 = boot(dbPath)
     b2.orchestrator.notifyHibernated(id)
+    await b2.mgr.previewsSettled(id)
     assert.deepEqual(b2.unavailable(), [[3000, 'hibernated']])
     assert.deepEqual(b2.sessions.get(id)?.state.previewPorts, [])
     b2.close()
@@ -128,6 +131,7 @@ describe('hibernation propagates to SessionManager', () => {
     const b = boot(dbPath)
     const { id } = await b.mgr.create('quiet')
     b.orchestrator.notifyHibernated(id)
+    await b.mgr.previewsSettled(id)
     assert.deepEqual(b.unavailable(), [])
     assert.deepEqual(b.removedSessions, [id])
     b.close()

@@ -79,6 +79,7 @@ describe('preview route replay across backend restarts', () => {
     emit({ type: 'preview:available', sessionId: id, port: 3000, url: 'u' })
     emit({ type: 'preview:available', sessionId: id, port: 5173, url: 'u' })
     emit({ type: 'preview:unavailable', sessionId: id, port: 5173, reason: 'stopped' })
+    await b1.mgr.previewsSettled(id)
     assert.deepEqual(routes1.map((r) => r.port), [3000, 5173])
     assert.deepEqual(b1.sessions.get(id)?.state.previewPorts, [3000])
     b1.close()

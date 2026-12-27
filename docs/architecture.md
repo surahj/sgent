@@ -67,9 +67,11 @@ changed since it was read), `list_dir`, `search_text` (ripgrep),
 
 ## Permissions
 
-Modes: `default` (ask), `acceptEdits` (file edits allowed), `plan`
-(read-only), `bypassPermissions` (development only). For each call the first
-answer wins: a matching allow/deny rule (rules can match content, e.g.
+Modes: `default` (*Ask first*: ask before edits and commands),
+`acceptEdits` (*Auto-edit*, the default for new sessions: file edits allowed,
+commands ask), `plan` (read-only), `bypassPermissions` (development only).
+Reads and read-only commands (`ls`, `cat`, `grep`…) never ask. For each call
+the first answer wins: a matching allow/deny rule (rules can match content, e.g.
 `run_command(git *)`) → the tool's own check → the mode's default → asking the
 user (*Allow once / for the session / always*, or *Deny*).
 

@@ -40,14 +40,34 @@ export function httpPortFromEnv(raw: string | undefined): number {
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : 8080
 }
 
+/** Marks Sgent's own waiting pages, so their retry script can tell them from the app's. */
+export const WAITING_HEADER = 'X-Sgent-Preview'
+
+/**
+ * Checks every 2 s (for up to 10 min) whether the app answers yet, and
+ * reloads once it does: a pane that loaded before the route or the dev server
+ * was ready recovers on its own. No braces: Caddy reads `{…}` in a body as a
+ * placeholder.
+ */
+const RETRY_SCRIPT = '<script>'
+  + 'let n=0;const t=setInterval(()=>++n>300?clearInterval(t):'
+  + "fetch(location.href,Object.fromEntries([['cache','no-store']]))"
+  + `.then(r=>r.headers.get('${WAITING_HEADER}')!=='waiting'&&(clearInterval(t),location.reload()))`
+  + '.catch(()=>0),2000)'
+  + '</script>'
+
 function page(title: string, body: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>`
     + '<style>body{font:15px/1.5 system-ui,sans-serif;color:#ddd;background:#111;display:grid;place-items:center;min-height:90vh;margin:0}'
     + 'main{max-width:30em;padding:2em;text-align:center}h1{font-size:1.1em;color:#fff}</style></head>'
-    + `<body><main><h1>${title}</h1><p>${body}</p></main></body></html>`
+    + `<body><main><h1>${title}</h1><p>${body}</p></main>${RETRY_SCRIPT}</body></html>`
 }
 
-const HTML = { 'Content-Type': ['text/html; charset=utf-8'] }
+const HTML = {
+  'Content-Type': ['text/html; charset=utf-8'],
+  'Cache-Control': ['no-store'],
+  [WAITING_HEADER]: ['waiting'],
+}
 
 /**
  * Last route: a preview address with no live route. Without it Caddy answers
@@ -60,7 +80,7 @@ export function fallbackRoute(): Record<string, unknown> {
       handler: 'static_response',
       status_code: 404,
       headers: HTML,
-      body: page('No preview is running here', 'This session has no dev server running on this port. Ask the agent to start the dev server again.'),
+      body: page('No preview is running here', 'This session has no dev server running on this port. This page reloads when one starts; or ask the agent to start the dev server again.'),
     }],
   }
 }
@@ -74,7 +94,7 @@ export function errorRoute(): Record<string, unknown> {
       headers: HTML,
       body: page(
         'The dev server isn’t responding',
-        'It may have stopped, or still be starting. Reload in a moment, or ask the agent to restart it. (Error {http.error.status_code})',
+        'It may have stopped, or still be starting. This page reloads when it answers; or ask the agent to restart it. (Error {http.error.status_code})',
       ),
     }],
   }

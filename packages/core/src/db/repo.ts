@@ -82,7 +82,7 @@ export interface RuleRow {
 
 export function defaultSessionState(): SessionState {
   return {
-    permissionMode: 'default',
+    permissionMode: 'acceptEdits',
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     lastEventId: 0,
     circuitBreakers: { compressionFailures: 0, retryFailures: {} },

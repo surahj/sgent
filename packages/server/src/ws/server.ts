@@ -3,7 +3,7 @@ import type { Server } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { SandboxOrchestrator } from '@sgent/core'
 import type { AuthDeps } from '../auth.js'
-import { isAuthorizedForWs } from '../auth.js'
+import { isAllowedOrigin, isAuthorizedForWs } from '../auth.js'
 import type { SessionManager } from '../sessions/manager.js'
 import { parseClientCommand } from './protocol.js'
 import type { ControlEvent } from './protocol.js'
@@ -38,6 +38,13 @@ export function attachWsServer(server: Server, opts: WsServerOptions): WebSocket
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     if (url.pathname !== '/ws') {
+      socket.destroy()
+      return
+    }
+    // A WebSocket isn't bound by CORS: without this any page (a preview,
+    // another site) could connect and drive the agent.
+    if (!isAllowedOrigin(opts.auth, req.headers.origin, req.headers.host)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
       socket.destroy()
       return
     }

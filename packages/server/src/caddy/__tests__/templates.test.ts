@@ -13,6 +13,7 @@ import {
   appRoute,
   previewRoute,
   routeId,
+  WAITING_HEADER,
 } from '../templates.js'
 
 describe('httpPortFromEnv', () => {
@@ -203,5 +204,60 @@ describe('app route (Compose)', () => {
     const hosts = (appRoute({ SGENT_APP_UPSTREAM: 'server:8787' })!['match'] as Array<{ host: string[] }>)[0]!.host
     const previewHost = (preview['match'] as Array<{ host?: string[] }>)[0]!.host![0]!
     expect(hosts).not.toContain(previewHost)
+  })
+})
+
+// v1.0 phase 34 (acceptance, bug D): a pane that loaded a preview before its
+// route (or its dev server) was ready stayed on the waiting page. The waiting
+// pages now poll and reload once the app answers.
+describe('waiting pages reload themselves', () => {
+  const pages = () => [fallbackRoute(), errorRoute()].map((r) => (r['handle'] as Array<Record<string, unknown>>)[0]!)
+
+  it('carry the waiting marker and are not cached', () => {
+    for (const h of pages()) {
+      const headers = h['headers'] as Record<string, string[]>
+      expect(headers[WAITING_HEADER]).toEqual(['waiting'])
+      expect(headers['Cache-Control']).toEqual(['no-store'])
+    }
+  })
+
+  it('their script has no braces, which Caddy would take for placeholders', () => {
+    for (const h of pages()) {
+      const script = /<script>(.*)<\/script>/.exec(String(h['body']))![1]!
+      expect(script).not.toMatch(/[{}]/)
+    }
+    // The error page's only placeholder is the status code.
+    const body = String(pages()[1]!['body'])
+    const placeholders = body.replace(/<style>.*<\/style>/, '').match(/\{[^}]*\}/g) ?? []
+    expect(new Set(placeholders)).toEqual(new Set(['{http.error.status_code}']))
+  })
+
+  async function run(responses: Array<{ waiting: boolean } | 'error'>) {
+    const script = /<script>(.*)<\/script>/.exec(String(pages()[0]!['body']))![1]!
+    const intervals: Array<() => void> = []
+    let reloads = 0
+    let cleared = false
+    let i = 0
+    const fetchStub = async (_url: string, init: { cache?: string }) => {
+      expect(init.cache).toBe('no-store')
+      const r = responses[Math.min(i++, responses.length - 1)]!
+      if (r === 'error') throw new Error('offline')
+      return { headers: { get: (n: string) => (n === WAITING_HEADER && r.waiting ? 'waiting' : null) } }
+    }
+    const fn = new Function('setInterval', 'clearInterval', 'fetch', 'location', script)
+    fn((cb: () => void) => (intervals.push(cb), 1), () => { cleared = true }, fetchStub, { href: 'http://x/', reload: () => reloads++ })
+    for (let k = 0; k < responses.length; k++) {
+      intervals[0]!()
+      await new Promise((r) => setTimeout(r, 0))
+    }
+    return { reloads, cleared }
+  }
+
+  it('keeps waiting while the waiting page answers or the network fails', async () => {
+    expect(await run([{ waiting: true }, 'error', { waiting: true }])).toEqual({ reloads: 0, cleared: false })
+  })
+
+  it('reloads once the app itself answers, and stops polling', async () => {
+    expect(await run([{ waiting: true }, { waiting: false }])).toEqual({ reloads: 1, cleared: true })
   })
 })

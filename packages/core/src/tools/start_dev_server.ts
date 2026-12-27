@@ -11,7 +11,17 @@ const PORT_PATTERNS: RegExp[] = [
   /localhost:(\d{4,5})/i,
 ]
 
-const PORT_DETECT_TIMEOUT_MS = 30_000
+/**
+ * Waiting for a dev server's port. Silence, not total time, is the failure:
+ * `npx -y <pkg>` can spend a minute downloading while printing progress.
+ * Tests shrink these.
+ */
+export const devServerTiming = {
+  /** Give up after this long without any output. */
+  idleMs: 30_000,
+  /** And after this long in all, output or not. */
+  maxMs: 180_000,
+}
 const MAX_CRASH_RESTARTS = 3
 const PROBE_INTERVAL_MS = 300
 /** Output kept for failure messages — enough for a stack trace's head. */
@@ -29,10 +39,12 @@ type Output = { name: string; port: number; url: string }
 
 const DESCRIPTION = `Start a long-lived development server inside the sandbox.
 
-Waits up to 30 s for the server to open a port (detected from stdout patterns
-such as ":3000", "listening on 8080", "ready at http://localhost:5173", or —
-when \`port\` is given — until that port accepts connections). Stdout
-is streamed to the terminal while waiting so framework errors appear immediately.
+Waits for the server to open a port (detected from stdout patterns such as
+":3000", "listening on 8080", "ready at http://localhost:5173", or — when
+\`port\` is given — until that port accepts connections): as long as it keeps
+printing, up to 3 minutes; 30 s of silence counts as a hang. A server that
+times out is stopped, so its port is free for the next attempt. Stdout is
+streamed to the terminal while waiting so framework errors appear immediately.
 
 Emits a preview:available event that opens the preview pane in the UI.
 
@@ -69,6 +81,13 @@ export const startDevServerTool: Tool<Input, Output> = {
 
     const portResult = await waitForPort(ctx, ptyId, input.name, input.port)
     if (!portResult.ok) {
+      if (portResult.timedOut) {
+        // Still running: stop it, or it keeps the port with no preview and the
+        // next attempt on that port fails (seen with a slow `npx` download).
+        await stopProcess(ctx, pid, ptyId)
+        ctx.processManager.updateStatus(input.name, 'stopped')
+        return { ok: false, error: `${portResult.error}\nStopped "${input.name}" so it doesn't hold the port; start it again, or pass \`port\` if it prints none.` }
+      }
       ctx.processManager.updateStatus(input.name, 'crashed')
       return { ok: false, error: portResult.error }
     }
@@ -87,7 +106,8 @@ export const startDevServerTool: Tool<Input, Output> = {
 
   isConcurrencySafe: () => false,
   isReadOnly: () => false,
-  checkPermissions: () => 'allow',
+  // Runs a command: asks in Ask first / Auto-edit like run_command does.
+  checkPermissions: () => 'passthrough',
 }
 
 function specOf(input: Input): DevServerSpec {
@@ -151,18 +171,41 @@ export function detectPortFromLine(line: string): number | undefined {
   }
 }
 
+type PortResult = { ok: true; port: number } | { ok: false; error: string; timedOut?: boolean }
+
 function waitForPort(
   ctx: SandboxContext,
   ptyId: string,
   processName: string,
   hintPort?: number,
-): Promise<{ ok: true; port: number } | { ok: false; error: string }> {
+): Promise<PortResult> {
   return new Promise((resolve) => {
     let done = false
     let unsub: () => void = () => {}
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    let capTimer: ReturnType<typeof setTimeout> | undefined
     // Failures used to report only the exit code, so the agent couldn't see
     // why (missing dependency, syntax error, port in use).
     let output = ''
+    const startedAt = Date.now()
+
+    const finish = (result: PortResult) => {
+      if (done) return
+      done = true
+      clearTimeout(idleTimer)
+      clearTimeout(capTimer)
+      unsub()
+      resolve(result)
+    }
+    const timeOut = (why: string) =>
+      finish({ ok: false, timedOut: true, error: withOutput(`Timed out waiting for "${processName}" to open a port (${why})`, output) })
+    // Restarted by every chunk of output: a slow but busy start is fine.
+    const armIdle = () => {
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => timeOut(`no output for ${Math.round(devServerTiming.idleMs / 1000)} s`), devServerTiming.idleMs)
+    }
+    armIdle()
+    capTimer = setTimeout(() => timeOut(`no port after ${Math.round((Date.now() - startedAt) / 1000)} s`), devServerTiming.maxMs)
 
     // With a port hint, don't trust it blindly: announcing the preview before
     // the server listens loads the pane into a 502 (most visible when servers
@@ -171,11 +214,7 @@ function waitForPort(
       const probe = async () => {
         while (!done) {
           if (await isListening(ctx, hintPort)) {
-            if (done) return
-            done = true
-            clearTimeout(timer)
-            unsub()
-            resolve({ ok: true, port: hintPort })
+            finish({ ok: true, port: hintPort })
             return
           }
           await new Promise((r) => setTimeout(r, PROBE_INTERVAL_MS))
@@ -184,24 +223,11 @@ function waitForPort(
       setTimeout(() => { void probe() }, 0)
     }
 
-    const timer = setTimeout(() => {
-      if (done) return
-      done = true
-      unsub()
-      resolve({
-        ok: false,
-        error: withOutput(`Timed out waiting for "${processName}" to open a port (30 s)`, output),
-      })
-    }, PORT_DETECT_TIMEOUT_MS)
-
     unsub = ctx.rpcClient!.onPtyEvent((ev) => {
       if (done || ev.ptyId !== ptyId) return
 
       if (ev.kind === 'pty:exit') {
-        done = true
-        clearTimeout(timer)
-        unsub()
-        resolve({
+        finish({
           ok: false,
           error: withOutput(`"${processName}" exited (code ${ev.exitCode ?? ev.signal}) before opening a port`, output),
         })
@@ -210,17 +236,25 @@ function waitForPort(
 
       if (ev.kind === 'pty:output') {
         output = (output + ev.data).slice(-OUTPUT_TAIL_CHARS * 4)
+        armIdle()
         if (hintPort !== undefined) return // the probe decides
         const port = detectPortFromLine(ev.data)
-        if (port !== undefined) {
-          done = true
-          clearTimeout(timer)
-          unsub()
-          resolve({ ok: true, port })
-        }
+        if (port !== undefined) finish({ ok: true, port })
       }
     })
+    // An event delivered synchronously during subscribe finished us before
+    // `unsub` was assigned: drop the subscription now.
+    if (done) unsub()
   })
+}
+
+/** Stop a dev server that never opened its port. Best effort: it may be gone. */
+async function stopProcess(ctx: SandboxContext, pid: number, ptyId: string): Promise<void> {
+  try {
+    await ctx.rpcClient?.call('abort_process', { pid, ptyId })
+  } catch {
+    // already exited
+  }
 }
 
 function setupCrashHandler(ctx: SandboxContext, input: Input, initialPtyId: string): void {
@@ -270,6 +304,13 @@ function setupCrashHandler(ctx: SandboxContext, input: Input, initialPtyId: stri
     ctx.processManager!.register(input.name, startResult.value.pid, { ptyId: currentPtyId, spec: specOf(input) })
 
     const portResult = await waitForPort(ctx, currentPtyId, input.name, input.port)
+    if (!portResult.ok && portResult.timedOut) {
+      // Running but never opened its port: give up (unsubscribing first, so
+      // the kill below isn't taken for another crash), then stop it.
+      giveUp()
+      await stopProcess(ctx, startResult.value.pid, currentPtyId)
+      return
+    }
     if (portResult.ok) {
       lastPort = portResult.port
       ctx.processManager!.updatePort(input.name, portResult.port)

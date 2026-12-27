@@ -42,6 +42,26 @@
 - Docs: README, self-hosting, configuration, architecture, contributing,
   security.
 
+### Fixed since 1.0.0-rc.1
+
+- **Security: requests from other sites are refused.** The API and the
+  WebSocket accepted requests from any origin, so a preview page, or any
+  website open in the same browser, could drive Sgent (also through DNS
+  rebinding). Only Sgent's own origin is accepted now.
+- **Permission modes are enforced.** Commands, file edits and dev servers ran
+  without asking in every mode, and Plan mode let writes through. Now
+  *Ask first* asks before edits and commands, *Auto-edit* asks before
+  commands, *Plan* refuses changes; read-only commands (`ls`, `cat`, `grep`…)
+  run without asking in all of them. New sessions start in *Auto-edit*;
+  existing sessions keep their mode.
+- **A dev server that never opens its port is stopped**, instead of holding
+  the port (with no preview) so the next attempt failed. It may take up to
+  3 minutes while it keeps printing (e.g. `npx` downloading); 30 s of silence
+  counts as a hang.
+- **The preview pane no longer gets stuck** on "No preview is running here":
+  the browser hears about a preview only once its route exists, and the
+  waiting pages reload themselves once the app answers.
+
 ## v0.4 — 2026-12-01
 
 - Live previews on their own subdomain (`<session>-<port>.preview.localhost`),

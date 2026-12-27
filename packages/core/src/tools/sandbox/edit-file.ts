@@ -88,5 +88,5 @@ export const editFileTool: Tool<
   },
   isConcurrencySafe: () => false,
   isReadOnly: () => false,
-  checkPermissions: () => 'allow',
+  checkPermissions: () => 'passthrough', // the permission mode decides
 }

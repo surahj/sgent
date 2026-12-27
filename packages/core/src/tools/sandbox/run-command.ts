@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { Tool } from '../../types.js'
-import { isCommandConcurrencySafe } from './command-classifier.js'
+import { isCommandConcurrencySafe, isCommandReadOnly } from './command-classifier.js'
 
 export interface RunCommandResult {
   exitCode: number | null
@@ -53,6 +53,10 @@ export const runCommandTool: Tool<z.infer<typeof schema>, RunCommandResult> = {
     })
   },
   isConcurrencySafe: (input) => isCommandConcurrencySafe(input.command),
+  // Plan mode allows read-only commands, git's included (Plan can't write
+  // the repo config that would make git run something).
   isReadOnly: (input) => isCommandConcurrencySafe(input.command),
-  checkPermissions: () => 'allow',
+  // Read-only lookups (ls, cat, grep…) run without asking; anything else
+  // goes to the permission mode (Ask first / Auto-edit ask, Bypass doesn't).
+  checkPermissions: (input) => (isCommandReadOnly(input.command) ? 'allow' : 'passthrough'),
 }

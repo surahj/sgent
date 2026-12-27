@@ -36,6 +36,11 @@ What Sgent protects (Docker Compose):
   Processes the agent runs don't inherit the token.
 - **Access**: a password (`SGENT_PASSWORD`) protects the UI and API. Sgent
   refuses to start without one when it's reachable from other machines.
+- **Other sites can't drive Sgent**: the API and WebSocket refuse requests
+  whose `Origin` isn't Sgent's own (`SGENT_PUBLIC_URL`, or the host the
+  request came to). Previews, which run untrusted code, have origins of their
+  own and are refused too. Without a password only localhost origins are
+  accepted, which also stops DNS rebinding.
 
 Known limits:
 

@@ -42,6 +42,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   }
   const isSecure = cookieSecure(process.env)
   const publicUrl = publicUrlFromEnv(process.env)
+  const authDeps = { mode: auth, isSecure, publicOrigin: publicUrl?.origin }
   if (publicUrl && /^[\d.]+$|:/.test(publicUrl.hostname) && !process.env['SGENT_PREVIEW_BASE_URL']) {
     console.warn(`[startup] SGENT_PUBLIC_URL uses an IP address; previews need a host name (<session>-<port>.preview.<host>). Set SGENT_PREVIEW_BASE_URL to a wildcard DNS name.`)
   }
@@ -92,7 +93,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
   manager.boot()
 
   const app = createApp({
-    auth: { mode: auth, isSecure },
+    auth: authDeps,
     manager,
     orchestrator,
     fanout,
@@ -107,7 +108,7 @@ export async function start(): Promise<{ close: () => Promise<void>; port: numbe
     fanout,
     manager,
     orchestrator,
-    auth: { mode: auth, isSecure },
+    auth: authDeps,
     serverStartedAt,
   })
 
